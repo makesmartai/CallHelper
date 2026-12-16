@@ -72,7 +72,7 @@ log = logging.getLogger("sidecar")
 HF_TOKEN = os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_TOKEN")
 MODEL_NAME = os.environ.get("PYANNOTE_MODEL", "pyannote/speaker-diarization-3.1")
 HOST = os.environ.get("DIARIZATION_HOST", "0.0.0.0")
-PORT = int(os.environ.get("DIARIZATION_PORT", "8765"))
+PORT = int(os.environ.get("DIARIZATION_PORT", "8879"))
 PARAKEET_MODEL = os.environ.get(
     "PARAKEET_MODEL", "mlx-community/parakeet-tdt-0.6b-v2"
 )

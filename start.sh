@@ -140,10 +140,10 @@ if [[ -d "$DIAR_VENV" ]] && diar_venv_is_healthy; then
 fi
 
 PORTS_OK=1
-require_port_free "${PORT:-3001}" "backend (PORT)" || PORTS_OK=0
-require_port_free "${CLIENT_PORT:-5173}" "client/vite (CLIENT_PORT)" || PORTS_OK=0
+require_port_free "${PORT:-8878}" "backend (PORT)" || PORTS_OK=0
+require_port_free "${CLIENT_PORT:-8877}" "client/vite (CLIENT_PORT)" || PORTS_OK=0
 if [[ "$DIAR_SHOULD_START" -eq 1 ]]; then
-  require_port_free "${DIARIZATION_PORT:-8765}" "diarization sidecar (DIARIZATION_PORT)" || PORTS_OK=0
+  require_port_free "${DIARIZATION_PORT:-8879}" "diarization sidecar (DIARIZATION_PORT)" || PORTS_OK=0
 fi
 if [[ "$PORTS_OK" -eq 0 ]]; then
   echo "" >&2
@@ -174,7 +174,7 @@ if [[ "$DIAR_SHOULD_START" -eq 1 ]]; then
     exec "$DIAR_PYTHON" service.py
   ) &
   DIAR_PID=$!
-  echo "Pyannote diarization sidecar starting (PID $DIAR_PID, http://0.0.0.0:${DIARIZATION_PORT:-8765})"
+  echo "Pyannote diarization sidecar starting (PID $DIAR_PID, http://0.0.0.0:${DIARIZATION_PORT:-8879})"
 elif [[ ! -d "$DIAR_VENV" ]]; then
   echo "Pyannote sidecar venv not found at server/diarization/.venv"
   echo "  Diarization will be disabled. Run: $0 --install  to set it up."
@@ -194,8 +194,8 @@ SERVER_PID=$!
 # so drop it in this process and pass it as BACKEND_PORT for the proxy.
 (
   cd client
-  backend_port="${PORT:-3001}"
-  client_port="${CLIENT_PORT:-5173}"
+  backend_port="${PORT:-8878}"
+  client_port="${CLIENT_PORT:-8877}"
   unset PORT
   export BACKEND_PORT="$backend_port"
   export CLIENT_PORT="$client_port"
@@ -205,10 +205,10 @@ CLIENT_PID=$!
 
 echo ""
 echo "Call Copilot:"
-echo "  server PID $SERVER_PID  ->  http://0.0.0.0:${PORT:-3001}"
-echo "  client PID $CLIENT_PID  ->  http://0.0.0.0:${CLIENT_PORT:-5173}"
+echo "  server PID $SERVER_PID  ->  http://0.0.0.0:${PORT:-8878}"
+echo "  client PID $CLIENT_PID  ->  http://0.0.0.0:${CLIENT_PORT:-8877}"
 if [[ -n "$DIAR_PID" ]]; then
-  echo "  diar   PID $DIAR_PID   ->  http://0.0.0.0:${DIARIZATION_PORT:-8765}"
+  echo "  diar   PID $DIAR_PID   ->  http://0.0.0.0:${DIARIZATION_PORT:-8879}"
 fi
 echo ""
 echo "Press Ctrl+C to stop."

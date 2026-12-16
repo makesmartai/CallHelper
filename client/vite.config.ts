@@ -9,8 +9,8 @@ const serverDir = path.resolve(clientDir, '../server');
 export default defineConfig(({ mode }) => {
   const serverEnv = loadEnv(mode, serverDir, '');
   const backendPort =
-    process.env.BACKEND_PORT || serverEnv.PORT || '3001';
-  const clientPort = Number(process.env.CLIENT_PORT || serverEnv.CLIENT_PORT || 5173);
+    process.env.BACKEND_PORT || serverEnv.PORT || '8878';
+  const clientPort = Number(process.env.CLIENT_PORT || serverEnv.CLIENT_PORT || 8877);
   const backendTarget = `http://127.0.0.1:${backendPort}`;
 
   return {

@@ -78,7 +78,7 @@ files, or audio under `server/data/`.
 `server/.env`:
 
 ```env
-PORT=3001
+PORT=8878
 DEEPGRAM_API_KEY=...
 OPENAI_API_KEY=...
 OPENAI_MODEL=gpt-5.6-terra
@@ -86,7 +86,7 @@ ANTHROPIC_API_KEY=...
 XAI_API_KEY=...
 
 # Pyannote sidecar
-DIARIZATION_URL=http://127.0.0.1:8765
+DIARIZATION_URL=http://127.0.0.1:8879
 HF_TOKEN=hf_xxxxxxxxxxxxxxxxxxxx
 DIARIZATION_INTERVAL_MS=10000
 
@@ -114,7 +114,7 @@ the `/token` endpoint.
 
 Leave `VITE_WS_URL` unset while using Vite. The page connects to
 same-origin `/copilot-ws`, and Vite proxies that to `PORT` from
-`server/.env`. A bare `ws://localhost:3001` does not connect.
+`server/.env`. A bare `ws://localhost:8878` does not connect.
 
 ---
 
@@ -126,13 +126,13 @@ same-origin `/copilot-ws`, and Vite proxies that to `PORT` from
 
 This boots three processes in one terminal:
 
-1. **Python pyannote sidecar** on port 8765 (skipped if its venv
+1. **Python pyannote sidecar** on port 8879 (skipped if its venv
    doesn't exist).
-2. **Node backend** on port 3001.
-3. **Vite dev server** on port 5173.
+2. **Node backend** on port 8878.
+3. **Vite dev server** on port 8877.
 
 `start.sh` binds all three on `0.0.0.0` (every network interface). Open
-<http://localhost:5173>, click **Start**, and grant the mic. Do not
+<http://localhost:8877>, click **Start**, and grant the mic. Do not
 port-forward these ports to the internet; the server has no auth.
 
 The first call after a cold start takes a few extra seconds because
@@ -178,9 +178,9 @@ Browser (React + Vite)            Node backend (Express + ws)            Python 
 
 | Tier | Port | Tech |
 | --- | --- | --- |
-| Frontend | 5173 | React + Vite + Tailwind |
-| Backend  | 3001 | Node 18+, Express, `ws`, OpenAI SDK, Deepgram SDK |
-| Diarization | 8765 | Python 3.10+, FastAPI, `pyannote.audio`, PyTorch |
+| Frontend | 8877 | React + Vite + Tailwind |
+| Backend  | 8878 | Node 18+, Express, `ws`, OpenAI SDK, Deepgram SDK |
+| Diarization | 8879 | Python 3.10+, FastAPI, `pyannote.audio`, PyTorch |
 
 Periodic diarization covers the last `DIARIZATION_WINDOW_SECONDS` of audio
 (default 120 s) every `DIARIZATION_INTERVAL_MS` (default 10 s). Speaker
@@ -273,7 +273,7 @@ CallHelper/
   - Is `DIARIZATION_URL` set in `server/.env`?
   - Is `server/diarization/.venv` present? Run `./start.sh --install`.
   - Did you accept the model terms and add a Hugging Face key in **Keys** (or set `HF_TOKEN` in `server/.env`)?
-  - Try `curl http://127.0.0.1:8765/health` to confirm the sidecar is up.
+  - Try `curl http://127.0.0.1:8879/health` to confirm the sidecar is up.
 - **Pyannote slow on the first run:** the model is being downloaded and
   loaded. Watch the diarization terminal for "Pipeline ready".
 - **`ASR` badge stuck on "Connecting":** check `DEEPGRAM_API_KEY` and your

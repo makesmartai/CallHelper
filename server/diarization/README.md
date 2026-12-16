@@ -48,7 +48,7 @@ The local transcription engine requires Apple Silicon. It downloads
 `mlx-community/parakeet-tdt-0.6b-v2` on its first use; set `PARAKEET_MODEL`
 to use a different compatible Parakeet MLX model.
 
-Health check: <http://127.0.0.1:8765/health>
+Health check: <http://127.0.0.1:8879/health>
 
 ## Memory usage
 

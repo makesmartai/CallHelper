@@ -8,7 +8,7 @@ dotenv.config({ path: path.resolve(__dirname, '../../server/.env') });
 // lib/runtimeKeys.ts) are read at the moment they are used.
 export const config = {
   host: process.env.HOST ?? '0.0.0.0',
-  port: parseInt(process.env.PORT ?? '3001', 10),
+  port: parseInt(process.env.PORT ?? '8878', 10),
   get deepgramApiKey(): string {
     return getKey('deepgram');
   },
