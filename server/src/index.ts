@@ -6,6 +6,7 @@
 //   - WebSocket server (audio streaming + real-time events)
 // ---------------------------------------------------------------------------
 
+import { coachSocket } from './ws/coachSocket';
 import express from 'express';
 import cors from 'cors';
 import http from 'http';
@@ -149,6 +150,14 @@ const wss = new WebSocketServer({ server, path: '/copilot-ws' });
 wss.on('connection', (ws, req) => {
   const origin = req.headers.origin ?? 'unknown';
   console.log(`[WS] New connection from ${origin}`);
+  if (new URL(req.url || '/', 'http://localhost').searchParams.get('mode') === 'coach') {
+    if (req.headers.origin && !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(req.headers.origin)) {
+      ws.close(1008, 'Coach Mode requires localhost');
+      return;
+    }
+    coachSocket(ws);
+    return;
+  }
   new ClientSocketHandler(ws);
 });
 
@@ -156,7 +165,7 @@ wss.on('error', (err) => {
   console.error('[WSS] Server error:', err.message);
 });
 
-server.listen(config.port, () => {
+server.listen(config.port, config.host, () => {
   console.log(`\nCall Copilot server running on http://localhost:${config.port}`);
   console.log(`   WebSocket: ws://localhost:${config.port}/copilot-ws`);
   console.log(`   Health:    http://localhost:${config.port}/health`);

@@ -300,3 +300,13 @@ CallHelper/
 ## License
 
 [MIT](LICENSE). Copyright (c) 2026 makeSmartio.
+
+## Personal Coach Mode
+
+Start the normal stack, open http://localhost:8877/coach and get consent from everyone in range. Use the default mic. Say a short sentence, wait for speaker labels, then pick your voice using the transcript. Recheck the label if it changes. This works best with people sharing a room. Headset audio from a remote caller may be missing.
+
+- Requires the local Parakeet / pyannote sidecar, a loopback DIARIZATION_URL and a configured Hugging Face token with access to the speaker model. The first run may download models. Deepgram is bypassed. The normal Keys dialog is available before starting, on the main page.
+- Every diarization pass (default 10 seconds), the app estimates your speaking time, pace, overlapping speech, reply gap, pitch and level shift within the last minute. Select a tile for its definition. Missing measurements display a dash. Mixed speech, missed words, changes in mic distance or a wrong speaker label can distort results. Overlap is not proof of interruption.
+- Local suggestions use simple rules. Optional AI suggestions send labeled excerpts from all speakers and measurements to the configured OpenAI service when new speech from you appears. Names in spoken words remain in the excerpts. The key and model come from the server configuration. Provider costs and data policies apply.
+- Mute disables microphone input and AI suggestions. Resume keeps the prior window. Stop & clear closes the connection and removes the report. Coach Mode avoids normal session files, browser transcript autosaves and AI log entries. It does not guarantee secure memory erasure. Use a trusted Mac with loopback-only listeners.
+- Verify with `cd server && npm run build && node --test test/coach.test.cjs` and `cd client && npm run build` from the project root.

@@ -27,9 +27,10 @@ export class WhisperLocalService {
 
   async start(
     onTranscript: TranscriptCallback,
-    onStatus: StatusCallback
+    onStatus: StatusCallback,
+    forceLocal = false
   ): Promise<void> {
-    if (!config.useLocalWhisper) return;
+    if (!forceLocal && !config.useLocalWhisper) return;
 
     onStatus('connecting');
 

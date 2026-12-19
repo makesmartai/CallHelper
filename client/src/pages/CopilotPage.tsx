@@ -8,7 +8,7 @@ import { StatusBadge } from '../components/StatusBadge';
 import { KeysDialog } from '../components/KeysDialog';
 import {
   getKeyStatus,
-  hasMissingKeys,
+  needsInitialSetup,
   isKeysDismissed,
   KeyStatusMap,
   loadSavedKeys,
@@ -346,7 +346,7 @@ export default function CopilotPage() {
       if (posted) void refreshServiceHealth();
       if (status) {
         setKeysStatus(status);
-        if (hasMissingKeys(status) && !isKeysDismissed()) setKeysOpen(true);
+        if (needsInitialSetup(status) && !isKeysDismissed()) setKeysOpen(true);
       }
     };
     void initKeys();
@@ -1505,6 +1505,7 @@ export default function CopilotPage() {
             <span className="text-xs text-gray-500 font-mono bg-gray-800 px-1.5 py-0.5 rounded">
               v1
             </span>
+            {appState === 'idle' && <a className="text-sm text-teal-300 hover:underline" href="/coach">Coach Mode ↗</a>}
           </div>
 
           <div className="flex items-center gap-2">
@@ -1543,11 +1544,14 @@ export default function CopilotPage() {
             onClick={() => {
               setKeysError(null);
               setKeysOpen(true);
+              void getKeyStatus().then(setKeysStatus);
             }}
             className="px-2.5 py-1 rounded text-xs font-medium bg-gray-800 hover:bg-gray-700 text-gray-300 transition-colors"
             title="Enter or update API keys"
           >
-            Keys
+            Keys{keysStatus && <span className="ml-1.5 text-emerald-300">
+              {Object.values(keysStatus).filter((key) => key.configured).length} configured
+            </span>}
           </button>
           {keysOpen && (
             <KeysDialog

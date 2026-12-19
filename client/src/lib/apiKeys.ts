@@ -10,14 +10,14 @@ export const KEY_FIELDS: Array<{ id: KeyId; label: string; help: string; href: s
   {
     id: 'deepgram',
     label: 'Deepgram',
-    help: 'Live transcription. Blank keeps local Parakeet.',
+    help: 'Cloud transcription. Local Parakeet is also available.',
     href: 'https://console.deepgram.com/',
     placeholder: 'Deepgram API key',
   },
   {
     id: 'openai',
     label: 'OpenAI',
-    help: 'Live analysis and summaries. Blank keeps mock analysis.',
+    help: 'Live analysis, summaries and optional Coach Mode suggestions.',
     href: 'https://platform.openai.com/',
     placeholder: 'OpenAI API key',
   },
@@ -38,7 +38,7 @@ export const KEY_FIELDS: Array<{ id: KeyId; label: string; help: string; href: s
   {
     id: 'huggingface',
     label: 'Hugging Face',
-    help: 'Speaker diarization. Blank leaves diarization off. Accept the pyannote model terms first.',
+    help: 'Speaker labels. Requires access to the pyannote model.',
     href: 'https://hf.co/settings/tokens',
     placeholder: 'Hugging Face token',
   },
@@ -90,8 +90,8 @@ export function setKeysDismissed(dismissed: boolean): void {
   }
 }
 
-export function hasMissingKeys(status: KeyStatusMap): boolean {
-  return KEY_IDS.some((id) => !status[id]?.configured);
+export function needsInitialSetup(status: KeyStatusMap): boolean {
+  return KEY_IDS.every((id) => !status[id]?.configured);
 }
 
 export async function getKeyStatus(): Promise<KeyStatusMap | null> {
