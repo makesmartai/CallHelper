@@ -207,6 +207,7 @@ class DiarizationService:
         # window of audio this call was given. Named profiles always win.
         speaker_mapping = {}
         speaker_embeddings: dict = {}
+        speaker_match: dict = {}
         try:
             profiles = {}
             profiles_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data/profiles"))
@@ -245,6 +246,7 @@ class DiarizationService:
                     if name:
                         speaker_mapping[speaker_id] = name
                         resolved_label = name
+                        speaker_match[name] = sim
                         log.info(f"Mapped speaker {speaker_id} -> profile '{name}' (sim: {sim:.2f})")
 
                 if speaker_id not in speaker_mapping and known:
@@ -252,6 +254,7 @@ class DiarizationService:
                     if label:
                         speaker_mapping[speaker_id] = label
                         resolved_label = label
+                        speaker_match[label] = sim
                         log.info(f"Mapped speaker {speaker_id} -> known '{label}' (sim: {sim:.2f})")
 
                 speaker_embeddings[resolved_label] = speaker_emb
@@ -276,6 +279,7 @@ class DiarizationService:
             "num_speakers": len(speakers),
             "took_ms": took_ms,
             "speaker_embeddings": {k: v.tolist() for k, v in speaker_embeddings.items()},
+            "speaker_match": speaker_match,
         }
 
     def get_embedding(self, wav_bytes: bytes) -> np.ndarray:

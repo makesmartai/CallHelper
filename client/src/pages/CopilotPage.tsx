@@ -4,7 +4,17 @@ import { TranscriptPanel } from '../components/TranscriptPanel';
 import { NotesPanel } from '../components/NotesPanel';
 import { SpeakersPanel } from '../components/SpeakersPanel';
 import { MicStatusBadge } from '../components/MicStatusBadge';
+import {
+  ModelCatalogResponse,
+  PROVIDER_LABELS,
+  buildOptions,
+  catalogSummary,
+  fetchModelCatalog,
+  isValidModelId,
+  optionLabel,
+} from '../lib/modelOptions';
 import { StatusBadge } from '../components/StatusBadge';
+import { StatusDetails } from '../components/StatusDetails';
 import { KeysDialog } from '../components/KeysDialog';
 import {
   getKeyStatus,
@@ -25,6 +35,30 @@ import {
   type AudioInputDevice,
 } from '../lib/audioDevices';
 import { AppState, TranscriptChunk, ServerMessage, LlmLogEntry } from '../lib/types';
+import {
+  aiView,
+  diarView,
+  BadgeStatus,
+  ErrorInfo,
+  ServiceReadiness,
+  formatClock,
+} from '../lib/serviceStatus';
+import { useMicTest } from '../lib/useMicTest';
+import { publishMicLevel } from '../lib/micLevelStore';
+import {
+  formatUsd,
+  PRICES_AS_OF,
+  priceFor,
+  projectHourly,
+  sessionCost,
+} from '../lib/analysisCost';
+import {
+  applyChunkCorrection,
+  CorrectionPatch,
+  liveChunks,
+  mergeDiarizationUpdates,
+  nextChunkId,
+} from '../lib/corrections';
 import { applyMerge, applyUnmerge, canonicalLabel } from '../lib/speakers';
 import {
   API_BASE,
@@ -34,6 +68,7 @@ import {
   clearLocalSnapshot,
   mergeAutosaveFromServer,
   concatArrayBuffers,
+  normalizeChunks,
   type LocalSessionSnapshot,
 } from '../lib/sessionAutosave';
 
@@ -41,14 +76,51 @@ const SPEAKER_ALIASES_KEY = 'copilot_speaker_aliases';
 const SPEAKER_MERGES_KEY = 'copilot_speaker_merges';
 const NOTES_KEY = 'copilot_notes';
 const DIARIZATION_ENABLED_KEY = 'copilot_diarization_enabled';
-
-type ServiceReadiness = 'ready' | 'mock' | 'disabled' | 'error' | 'unknown';
+const WS_LOST_MESSAGE =
+  'Connection to the backend was lost and the microphone was stopped. Reconnecting automatically; start a new session when WS shows Connected.';
+const ANALYSIS_INTERVAL_KEY = 'copilot_analysis_interval_ms';
+const ANALYSIS_INTERVALS = [
+  { ms: 3000, label: '3 s' },
+  { ms: 10000, label: '10 s' },
+  { ms: 30000, label: '30 s' },
+  { ms: 60000, label: '60 s' },
+] as const;
 
 interface HealthServices {
   asr: ServiceReadiness;
   openai: ServiceReadiness;
   diarization: ServiceReadiness;
+  diarDetail: string | null;
+  diarBusy: boolean;
 }
+
+interface DiarInfo {
+  status: string;
+  detail?: string;
+  code?: string;
+  nextAttemptAt?: number;
+  failures?: number;
+  lastSuccessAt: number | null;
+  lastError: ErrorInfo | null;
+}
+
+interface AiInfo {
+  status: string;
+  detail?: string;
+  code?: string;
+  waitingFor?: string;
+  at?: number;
+  nextRunAt?: number;
+  model?: string;
+  requestedModel?: string;
+}
+
+const INITIAL_DIAR: DiarInfo = {
+  status: 'disconnected',
+  lastSuccessAt: null,
+  lastError: null,
+};
+const INITIAL_AI: AiInfo = { status: 'waiting' };
 
 function readinessToBadge(
   readiness: ServiceReadiness
@@ -59,15 +131,6 @@ function readinessToBadge(
   return 'disconnected';
 }
 const OPENAI_MODEL_KEY = 'copilot_openai_model';
-const OPENAI_MODELS = [
-  { id: 'gpt-5.6-terra', label: 'GPT-5.6 Terra — balanced' },
-  { id: 'gpt-5.6-sol', label: 'GPT-5.6 Sol — highest quality' },
-  { id: 'gpt-5.6-luna', label: 'GPT-5.6 Luna — fastest / lowest cost' },
-  { id: 'gpt-4o-mini', label: 'GPT-4o mini — legacy economical' },
-  { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5 — fastest' },
-  { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
-  { id: 'grok-4.7', label: 'Grok 4.7' },
-] as const;
 
 function encodeWav(chunks: ArrayBuffer[]): Blob {
   const totalSamples = chunks.reduce((n, b) => n + b.byteLength / 2, 0);
@@ -143,6 +206,8 @@ export default function CopilotPage() {
     asr: 'unknown',
     openai: 'unknown',
     diarization: 'unknown',
+    diarDetail: null,
+    diarBusy: false,
   });
   const [restoreOffer, setRestoreOffer] = useState<LocalSessionSnapshot | null>(null);
   const [keysStatus, setKeysStatus] = useState<KeyStatusMap | null>(null);
@@ -150,7 +215,26 @@ export default function CopilotPage() {
   const [keysSaving, setKeysSaving] = useState(false);
   const [keysError, setKeysError] = useState<string | null>(null);
   const [deepgramStatus, setDeepgramStatus] = useState('disconnected');
-  const [diarStatus, setDiarStatus] = useState<'disconnected' | 'idle' | 'running' | 'connected' | 'error'>('disconnected');
+  const [diar, setDiar] = useState<DiarInfo>(INITIAL_DIAR);
+  const setDiarStatus = useCallback((status: string) => {
+    setDiar((prev) => ({ ...prev, status }));
+  }, []);
+  const [aiInfo, setAiInfo] = useState<AiInfo>(INITIAL_AI);
+  const [aiNotice, setAiNotice] = useState<string | null>(null);
+  const aiNoticeTimerRef = useRef<number | null>(null);
+  const [correctionMessage, setCorrectionMessage] = useState<string | null>(null);
+  const correctionTimerRef = useRef<number | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+  const [noSignal, setNoSignal] = useState(false);
+  const lastSignalAtRef = useRef<number>(Date.now());
+  const [analysisIntervalMs, setAnalysisIntervalMs] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(ANALYSIS_INTERVAL_KEY));
+      return ANALYSIS_INTERVALS.some((o) => o.ms === saved) ? saved : 3000;
+    } catch {
+      return 3000;
+    }
+  });
   const [diarizationEnabled, setDiarizationEnabled] = useState(() => {
     try {
       const raw = localStorage.getItem(DIARIZATION_ENABLED_KEY);
@@ -182,17 +266,20 @@ export default function CopilotPage() {
   const [llmLogEntries, setLlmLogEntries] = useState<LlmLogEntry[]>([]);
   const [logPaneOpen, setLogPaneOpen] = useState(false);
   const [expandedLogIds, setExpandedLogIds] = useState<Set<number>>(new Set());
-  const [analysisWarning, setAnalysisWarning] = useState<string | null>(null);
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [summaryMessage, setSummaryMessage] = useState<string | null>(null);
   const [openAiModel, setOpenAiModel] = useState(() => {
     try {
       const saved = localStorage.getItem(OPENAI_MODEL_KEY);
-      return OPENAI_MODELS.some((model) => model.id === saved) ? saved! : 'gpt-5.6-terra';
+      return saved && isValidModelId(saved) ? saved : 'gpt-5.6-terra';
     } catch {
       return 'gpt-5.6-terra';
     }
   });
+  const [modelCatalog, setModelCatalog] = useState<ModelCatalogResponse | null>(null);
+  const [modelCatalogLoading, setModelCatalogLoading] = useState(true);
+  const [customModelOpen, setCustomModelOpen] = useState(false);
+  const [customModelText, setCustomModelText] = useState('');
   const [livePauseSecs, setLivePauseSecs] = useState<number | null>(null);
   // AI analysis is OFF by default — the user opts in via the Resume button
   // or fires single passes via Run Now.
@@ -228,13 +315,27 @@ export default function CopilotPage() {
   const [activeMicLabel, setActiveMicLabel] = useState<string | null>(null);
 
   const audioCaptureRef = useRef<AudioCapture | null>(null);
+  const micTest = useMicTest(selectedMicDeviceId);
+  const cancelMicTest = micTest.cancel;
+  const buildCaptureOptions = useCallback(
+    (deviceId?: string) => ({
+      deviceId: deviceId || undefined,
+      onLevel: (stats: { rms: number; peak: number }) => {
+        publishMicLevel(stats);
+        if (stats.peak > 0) lastSignalAtRef.current = Date.now();
+      },
+      onTrackEnded: () => {
+        setNoSignal(true);
+        setError('The microphone was disconnected. Stop the session and pick a microphone to continue.');
+      },
+    }),
+    []
+  );
   const audioChunksRef = useRef<ArrayBuffer[]>([]);
   const startTimeoutRef = useRef<number | null>(null);
   const promptDebounceRef = useRef<number | null>(null);
   const analysisBottomRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const analysisWatchdogRef = useRef<number | null>(null);
-  const firstTranscriptRef = useRef<boolean>(false);
   const lastSpeechAtRef = useRef<number>(0);
   const pauseCheckIntervalRef = useRef<number | null>(null);
   const pauseForcedRef = useRef<boolean>(false);
@@ -308,7 +409,7 @@ export default function CopilotPage() {
         services?: {
           asr?: { status?: ServiceReadiness };
           openai?: { status?: ServiceReadiness };
-          diarization?: { status?: ServiceReadiness };
+          diarization?: { status?: ServiceReadiness; detail?: string | null; busy?: boolean };
         };
       };
       if (data.mockMode) {
@@ -318,12 +419,16 @@ export default function CopilotPage() {
         asr: data.services?.asr?.status ?? 'unknown',
         openai: data.services?.openai?.status ?? 'unknown',
         diarization: data.services?.diarization?.status ?? 'unknown',
+        diarDetail: data.services?.diarization?.detail ?? null,
+        diarBusy: data.services?.diarization?.busy === true,
       });
     } catch {
       setServiceHealth({
         asr: 'error',
         openai: 'error',
         diarization: 'error',
+        diarDetail: 'The backend did not answer.',
+        diarBusy: false,
       });
     }
   }, []);
@@ -372,6 +477,7 @@ export default function CopilotPage() {
         return;
       }
       setKeysStatus(result.keys);
+      void loadModelCatalog(true);
       if (result.sidecarError) {
         setKeysError(`Saved, but the speaker sidecar did not accept the Hugging Face token: ${result.sidecarError}`);
         return;
@@ -573,7 +679,7 @@ export default function CopilotPage() {
     if (wsClient.isConnected) {
       wsClient.sendJSON({
         type: 'load_transcript',
-        transcriptChunks: snap.transcriptChunks,
+        transcriptChunks: liveChunks(snap.transcriptChunks),
       });
       wsClient.sendJSON({ type: 'set_prompt', prompt: snap.prompt });
       wsClient.sendJSON({ type: 'set_speaker_aliases', aliases: snap.speakerAliases });
@@ -624,6 +730,44 @@ export default function CopilotPage() {
     };
   }, [appState]);
 
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setNow(Date.now());
+      if (appStateRef.current === 'listening') {
+        const track = audioCaptureRef.current;
+        const quiet = Date.now() - lastSignalAtRef.current >= 10_000;
+        const dead = track ? !track.isTrackLive() : false;
+        setNoSignal((prev) => (prev === (quiet || dead) ? prev : quiet || dead));
+      }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const analysisIntervalRef = useRef<number>(analysisIntervalMs);
+  useEffect(() => {
+    analysisIntervalRef.current = analysisIntervalMs;
+  }, [analysisIntervalMs]);
+  const transcriptChunksRef = useRef<TranscriptChunk[]>(transcriptChunks);
+  useEffect(() => {
+    transcriptChunksRef.current = transcriptChunks;
+  }, [transcriptChunks]);
+
+  const appStateRef = useRef<AppState>(appState);
+  useEffect(() => {
+    appStateRef.current = appState;
+  }, [appState]);
+  const sessionIdRef = useRef<string | null>(sessionId);
+  useEffect(() => {
+    sessionIdRef.current = sessionId;
+  }, [sessionId]);
+  const knownSpeakersRef = useRef<string[]>([]);
+
+  const showCorrectionMessage = useCallback((message: string) => {
+    setCorrectionMessage(message);
+    if (correctionTimerRef.current !== null) window.clearTimeout(correctionTimerRef.current);
+    correctionTimerRef.current = window.setTimeout(() => setCorrectionMessage(null), 7000);
+  }, []);
+
   const handleServerMessage = useCallback((msg: ServerMessage) => {
     switch (msg.type) {
       case 'session_started':
@@ -635,11 +779,14 @@ export default function CopilotPage() {
         setMockMode(msg.mockMode);
         setAppState('listening');
         setError(null);
-        setDiarStatus(
-          msg.mockMode.diarization || !diarizationEnabledRef.current
-            ? 'disconnected'
-            : 'idle'
-        );
+        setDiar({
+          ...INITIAL_DIAR,
+          status:
+            msg.mockMode.diarization || !diarizationEnabledRef.current ? 'disconnected' : 'idle',
+        });
+        setAiInfo(INITIAL_AI);
+        setNoSignal(false);
+        lastSignalAtRef.current = Date.now();
         // Re-sync persisted aliases / merges / notes / pause-state to the
         // fresh server session so the server matches the user's preferences.
         if (wsClient.isConnected) {
@@ -659,6 +806,10 @@ export default function CopilotPage() {
           wsClient.sendJSON({
             type: 'set_diarization_enabled',
             enabled: diarizationEnabledRef.current,
+          });
+          wsClient.sendJSON({
+            type: 'set_analysis_interval',
+            intervalMs: analysisIntervalRef.current,
           });
         }
         break;
@@ -697,14 +848,6 @@ export default function CopilotPage() {
           pauseForcedRef.current = false;
           setLivePauseSecs(null);
           setPartialText(null);
-          if (!firstTranscriptRef.current) {
-            firstTranscriptRef.current = true;
-            analysisWatchdogRef.current = window.setTimeout(() => {
-              setAnalysisWarning(
-                'No analysis response received yet. Check that an OpenAI key is set and the prompt is not empty.'
-              );
-            }, 20_000);
-          }
         } else {
           setPartialText(msg.text);
         }
@@ -712,36 +855,70 @@ export default function CopilotPage() {
 
       case 'diarization_update': {
         setNumSpeakers(msg.numSpeakers);
-        setTranscriptChunks((prev) => {
-          if (msg.updates.length === 0) return prev;
-          const byId = new Map(msg.updates.map((u) => [u.id, u.speaker]));
-          let mutated = false;
-          const next = prev.map((c) => {
-            if (byId.has(c.id)) {
-              mutated = true;
-              return { ...c, speaker: byId.get(c.id) ?? c.speaker };
-            }
-            return c;
-          });
-          return mutated ? next : prev;
-        });
+        setTranscriptChunks((prev) => mergeDiarizationUpdates(prev, msg.updates));
         break;
       }
 
       case 'status':
         if (msg.service === 'deepgram') setDeepgramStatus(msg.status);
         if (msg.service === 'diarization') {
-          setDiarStatus(msg.status as typeof diarStatus);
+          setDiar((prev) => {
+            return {
+              status: msg.status,
+              detail: msg.detail,
+              code: msg.code,
+              nextAttemptAt: msg.nextAttemptAt,
+              failures: msg.failures,
+              lastSuccessAt: msg.lastSuccessAt ?? prev.lastSuccessAt,
+              lastError: msg.lastError ?? prev.lastError,
+            };
+          });
         }
+        if (msg.service === 'openai') {
+          setAiInfo({
+            status: msg.status,
+            detail: msg.detail,
+            code: msg.code,
+            waitingFor: msg.waitingFor,
+            at: msg.at,
+            nextRunAt: msg.nextRunAt,
+            model: msg.model,
+            requestedModel: msg.requestedModel,
+          });
+        }
+        break;
+
+      case 'notice':
+        setAiNotice(msg.message);
+        if (aiNoticeTimerRef.current !== null) window.clearTimeout(aiNoticeTimerRef.current);
+        aiNoticeTimerRef.current = window.setTimeout(() => setAiNotice(null), 7000);
+        break;
+
+      case 'chunk_corrected':
+        setTranscriptChunks((prev) =>
+          prev.map((c) =>
+            c.id === msg.chunk.id
+              ? {
+                  ...c,
+                  text: msg.chunk.text,
+                  speaker: msg.chunk.speaker,
+                  speakerLocked: msg.chunk.speakerLocked === true ? true : undefined,
+                  edited: msg.chunk.edited === true ? true : undefined,
+                  originalText: msg.chunk.originalText,
+                  confidence: msg.chunk.confidence,
+                  confidenceReason: msg.chunk.confidenceReason ?? null,
+                }
+              : c
+          )
+        );
+        break;
+
+      case 'chunk_correction_failed':
+        showCorrectionMessage(msg.message);
         break;
 
       case 'analysis':
         setAnalysisResults((prev) => [...prev, { result: msg.result, timestamp: msg.timestamp }]);
-        if (analysisWatchdogRef.current !== null) {
-          window.clearTimeout(analysisWatchdogRef.current);
-          analysisWatchdogRef.current = null;
-        }
-        setAnalysisWarning(null);
         break;
 
       case 'summary_status':
@@ -788,15 +965,20 @@ export default function CopilotPage() {
       setWsConnected(connected);
       if (connected) {
         setError((current) =>
-          current === 'Connection to backend lost. Refresh to reconnect.' ||
+          current === WS_LOST_MESSAGE ||
           current === 'Could not connect to backend. Is the server running?' ||
           current?.startsWith('Could not open the live WebSocket')
             ? null
             : current
         );
       } else {
+        audioCaptureRef.current?.stop();
+        audioCaptureRef.current = null;
+        setActiveMicLabel(null);
+        setNoSignal(false);
+        publishMicLevel({ rms: 0, peak: 0 });
         setAppState('idle');
-        setError('Connection to backend lost. Refresh to reconnect.');
+        setError(WS_LOST_MESSAGE);
       }
     });
     const removeMsg = wsClient.onMessage(handleServerMessage);
@@ -839,20 +1021,16 @@ export default function CopilotPage() {
     void clearLocalSnapshot();
     setAppState('starting');
     setError(null);
-    setAnalysisWarning(null);
+    cancelMicTest();
+    setDiar({ ...INITIAL_DIAR, status: 'idle' });
+    setAiInfo(INITIAL_AI);
+    setNoSignal(false);
+    lastSignalAtRef.current = Date.now();
     audioChunksRef.current = [];
-    firstTranscriptRef.current = false;
-    if (analysisWatchdogRef.current !== null) {
-      window.clearTimeout(analysisWatchdogRef.current);
-      analysisWatchdogRef.current = null;
-    }
 
     let capture: AudioCapture;
     try {
-      capture = await startAudioCapture(
-        sendAudioChunk,
-        selectedMicDeviceId ? { deviceId: selectedMicDeviceId } : undefined
-      );
+      capture = await startAudioCapture(sendAudioChunk, buildCaptureOptions(selectedMicDeviceId));
       setSelectedMicDeviceId(capture.deviceId);
       storeMicDeviceId(capture.deviceId);
       setActiveMicLabel(capture.deviceLabel);
@@ -885,7 +1063,11 @@ export default function CopilotPage() {
       type: 'set_diarization_enabled',
       enabled: diarizationEnabledRef.current,
     });
-    wsClient.sendJSON({ type: 'start_session' });
+    wsClient.sendJSON({ type: 'set_analysis_interval', intervalMs: analysisIntervalRef.current });
+    wsClient.sendJSON({
+      type: 'start_session',
+      nextChunkId: nextChunkId(transcriptChunksRef.current),
+    });
 
     const id = window.setTimeout(() => {
       setAppState((current) => {
@@ -900,7 +1082,16 @@ export default function CopilotPage() {
       });
     }, 10_000);
     startTimeoutRef.current = id;
-  }, [appState, openAiModel, prompt, refreshMicDevices, selectedMicDeviceId, sendAudioChunk]);
+  }, [
+    appState,
+    buildCaptureOptions,
+    cancelMicTest,
+    openAiModel,
+    prompt,
+    refreshMicDevices,
+    selectedMicDeviceId,
+    sendAudioChunk,
+  ]);
 
   const handleMicChange = useCallback(
     async (deviceId: string) => {
@@ -918,7 +1109,7 @@ export default function CopilotPage() {
       audioCaptureRef.current = null;
 
       try {
-        const capture = await startAudioCapture(sendAudioChunk, { deviceId });
+        const capture = await startAudioCapture(sendAudioChunk, buildCaptureOptions(deviceId));
         audioCaptureRef.current = capture;
         setSelectedMicDeviceId(capture.deviceId);
         storeMicDeviceId(capture.deviceId);
@@ -928,9 +1119,10 @@ export default function CopilotPage() {
       } catch (err) {
         if (previousDeviceId) {
           try {
-            const capture = await startAudioCapture(sendAudioChunk, {
-              deviceId: previousDeviceId,
-            });
+            const capture = await startAudioCapture(
+              sendAudioChunk,
+              buildCaptureOptions(previousDeviceId)
+            );
             audioCaptureRef.current = capture;
             setSelectedMicDeviceId(capture.deviceId);
             storeMicDeviceId(capture.deviceId);
@@ -951,7 +1143,7 @@ export default function CopilotPage() {
         );
       }
     },
-    [appState, refreshMicDevices, selectedMicDeviceId, sendAudioChunk]
+    [appState, buildCaptureOptions, refreshMicDevices, selectedMicDeviceId, sendAudioChunk]
   );
 
   const handleStop = useCallback(() => {
@@ -962,11 +1154,8 @@ export default function CopilotPage() {
     audioCaptureRef.current = null;
     setActiveMicLabel(null);
     wsClient.sendJSON({ type: 'stop_session' });
-    if (analysisWatchdogRef.current !== null) {
-      window.clearTimeout(analysisWatchdogRef.current);
-      analysisWatchdogRef.current = null;
-    }
-    firstTranscriptRef.current = false;
+    setNoSignal(false);
+    publishMicLevel({ rms: 0, peak: 0 });
   }, [appState]);
 
   const handleExport = useCallback(() => {
@@ -978,7 +1167,7 @@ export default function CopilotPage() {
       llmLogEntries.length > 0
     ) {
       const payload = {
-        version: 4,
+        version: 5,
         exportedAt: new Date().toISOString(),
         sessionId,
         prompt,
@@ -1032,22 +1221,18 @@ export default function CopilotPage() {
     setExpandedLogIds(new Set());
     setSessionId(null);
     setError(null);
-    setAnalysisWarning(null);
+    setAiInfo(INITIAL_AI);
+    setAiNotice(null);
     setIsSummarizing(false);
     setSummaryMessage(null);
     setDeepgramStatus('disconnected');
-    setDiarStatus('disconnected');
+    setDiar(INITIAL_DIAR);
     setNumSpeakers(0);
     setAnalysisPaused(true);
     setActiveMicLabel(null);
     audioChunksRef.current = [];
-    firstTranscriptRef.current = false;
     lastSpeechAtRef.current = 0;
     pauseForcedRef.current = false;
-    if (analysisWatchdogRef.current !== null) {
-      window.clearTimeout(analysisWatchdogRef.current);
-      analysisWatchdogRef.current = null;
-    }
   }, []);
 
   const handleUploadAudio = useCallback(() => {
@@ -1127,7 +1312,8 @@ export default function CopilotPage() {
           data.version !== 1 &&
           data.version !== 2 &&
           data.version !== 3 &&
-          data.version !== 4
+          data.version !== 4 &&
+          data.version !== 5
         ) {
           setError(`Import failed: unrecognized version "${data.version}"`);
           return;
@@ -1141,7 +1327,7 @@ export default function CopilotPage() {
         }
         if (
           typeof data.analysisModel === 'string' &&
-          OPENAI_MODELS.some((model) => model.id === data.analysisModel)
+          isValidModelId(data.analysisModel)
         ) {
           setOpenAiModel(data.analysisModel);
           try {
@@ -1155,21 +1341,13 @@ export default function CopilotPage() {
         }
         if (Array.isArray(data.transcriptChunks)) {
           // v1 chunks didn't have id or speaker — backfill those.
-          const importedChunks = data.transcriptChunks.map(
-            (c: TranscriptChunk, idx: number) => ({
-              id: c.id ?? idx + 1,
-              text: c.text,
-              isFinal: c.isFinal ?? true,
-              timestamp: c.timestamp,
-              speaker: c.speaker ?? null,
-            })
-          );
+          const importedChunks = normalizeChunks(data.transcriptChunks);
           setTranscriptChunks(importedChunks);
           setSpeakerFilter(null);
           if (wsClient.isConnected) {
             wsClient.sendJSON({
               type: 'load_transcript',
-              transcriptChunks: importedChunks,
+              transcriptChunks: liveChunks(importedChunks),
             });
           }
         }
@@ -1346,13 +1524,24 @@ export default function CopilotPage() {
   const handleRunNow = useCallback(() => {
     if (wsClient.isConnected) {
       if (appState !== 'listening') {
-        wsClient.sendJSON({ type: 'load_transcript', transcriptChunks });
+        wsClient.sendJSON({ type: 'load_transcript', transcriptChunks: liveChunks(transcriptChunks) });
         wsClient.sendJSON({ type: 'set_prompt', prompt });
       }
       wsClient.sendJSON({ type: 'set_model', model: openAiModel });
       wsClient.sendJSON({ type: 'force_analysis', source: 'user' });
     }
   }, [appState, openAiModel, prompt, transcriptChunks]);
+
+  const loadModelCatalog = useCallback(async (refresh: boolean) => {
+    setModelCatalogLoading(true);
+    const result = await fetchModelCatalog(API_BASE, refresh);
+    setModelCatalog((prev) => result ?? prev);
+    setModelCatalogLoading(false);
+  }, []);
+
+  useEffect(() => {
+    void loadModelCatalog(false);
+  }, [loadModelCatalog]);
 
   const handleModelChange = useCallback((model: string) => {
     setOpenAiModel(model);
@@ -1366,12 +1555,98 @@ export default function CopilotPage() {
     }
   }, []);
 
+  const handleIntervalChange = useCallback((intervalMs: number) => {
+    setAnalysisIntervalMs(intervalMs);
+    try {
+      localStorage.setItem(ANALYSIS_INTERVAL_KEY, String(intervalMs));
+    } catch {
+      // ignore
+    }
+    if (wsClient.isConnected) {
+      wsClient.sendJSON({ type: 'set_analysis_interval', intervalMs });
+    }
+  }, []);
+
+  const submitCorrection = useCallback(
+    (id: number, patch: CorrectionPatch, options?: { newSpeaker?: boolean }) => {
+      const current = transcriptChunksRef.current.find((c) => c.id === id);
+      if (!current) return;
+      const live = appStateRef.current === 'listening' || appStateRef.current === 'stopping';
+
+      if (live && wsClient.isConnected) {
+        if (options?.newSpeaker) {
+          wsClient.sendJSON({ type: 'correct_chunk', id, newSpeaker: true });
+          return;
+        }
+        const updated = applyChunkCorrection(current, patch);
+        if (!updated) {
+          showCorrectionMessage('Transcript text cannot be empty.');
+          return;
+        }
+        setTranscriptChunks((prev) => prev.map((c) => (c.id === id ? updated : c)));
+        wsClient.sendJSON({ type: 'correct_chunk', id, ...patch });
+        return;
+      }
+
+      const effective: CorrectionPatch = options?.newSpeaker
+        ? { speaker: patch.speaker }
+        : patch;
+      const updated = applyChunkCorrection(current, effective);
+      if (!updated) {
+        showCorrectionMessage('Transcript text cannot be empty.');
+        return;
+      }
+      setTranscriptChunks((prev) => prev.map((c) => (c.id === id ? updated : c)));
+
+      const savedSessionId = sessionIdRef.current;
+      if (savedSessionId) {
+        void fetch(
+          `${API_BASE}/sessions/${encodeURIComponent(savedSessionId)}/chunks/${id}`,
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...effective, previousText: current.text }),
+          }
+        )
+          .then((res) => {
+            if (res.status === 409) {
+              showCorrectionMessage('The saved copy of this line did not match, so only this view changed.');
+            }
+          })
+          .catch(() => {
+            showCorrectionMessage('Could not reach the server, so the saved copy was not updated.');
+          });
+      }
+    },
+    [showCorrectionMessage]
+  );
+
+  const handleEditChunk = useCallback(
+    (id: number, text: string) => submitCorrection(id, { text }),
+    [submitCorrection]
+  );
+  const handleRestoreChunk = useCallback(
+    (id: number) => submitCorrection(id, { restore: true }),
+    [submitCorrection]
+  );
+  const handleChangeChunkSpeaker = useCallback(
+    (id: number, speaker: string | null) => {
+      const isNew = speaker !== null && !knownSpeakersRef.current.includes(speaker);
+      submitCorrection(id, { speaker }, isNew ? { newSpeaker: true } : undefined);
+    },
+    [submitCorrection]
+  );
+  const handleAutoChunkSpeaker = useCallback(
+    (id: number) => submitCorrection(id, { autoSpeaker: true }),
+    [submitCorrection]
+  );
+
   const handleSummarizeEntireCall = useCallback(() => {
     if (!wsClient.isConnected || transcriptChunks.length === 0 || isSummarizing) return;
     setError(null);
     setSummaryMessage('Preparing entire-call summary…');
     if (appState !== 'listening') {
-      wsClient.sendJSON({ type: 'load_transcript', transcriptChunks });
+      wsClient.sendJSON({ type: 'load_transcript', transcriptChunks: liveChunks(transcriptChunks) });
     }
     wsClient.sendJSON({ type: 'set_model', model: openAiModel });
     wsClient.sendJSON({ type: 'summarize_call' });
@@ -1435,6 +1710,7 @@ export default function CopilotPage() {
     }
     return ordered;
   }, [transcriptChunks]);
+  knownSpeakersRef.current = knownRawSpeakers;
 
   const visibleTranscriptChunks = useMemo(() => {
     if (!speakerFilter) return transcriptChunks;
@@ -1448,20 +1724,27 @@ export default function CopilotPage() {
   const diarServerAvailable =
     !mockMode.diarization && serviceHealth.diarization !== 'disabled';
 
-  const diarBadgeStatus =
-    !diarizationEnabled
-      ? 'off'
-      : isListening || appState === 'starting' || appState === 'stopping'
-      ? mockMode.diarization
-        ? 'disconnected'
-        : diarStatus === 'running'
-        ? 'connecting'
-        : diarStatus === 'idle' || diarStatus === 'connected'
-        ? 'connected'
-        : diarStatus === 'error'
-        ? 'error'
-        : 'disconnected'
-      : readinessToBadge(serviceHealth.diarization);
+  const sessionActive = isListening || appState === 'starting' || appState === 'stopping';
+
+  const diarStatusView = diarView(
+    {
+      enabled: diarizationEnabled,
+      sessionActive,
+      notConfiguredInSession: mockMode.diarization,
+      status: diar.status,
+      detail: diar.detail,
+      code: diar.code,
+      nextAttemptAt: diar.nextAttemptAt,
+      failures: diar.failures,
+      lastSuccessAt: diar.lastSuccessAt,
+      lastError: diar.lastError,
+      health: serviceHealth.diarization,
+      healthDetail: serviceHealth.diarDetail,
+      healthBusy: serviceHealth.diarBusy,
+    },
+    now
+  );
+  const diarBadgeStatus = diarStatusView.badge;
 
   const asrBadgeStatus =
     isListening || appState === 'starting' || appState === 'stopping'
@@ -1476,16 +1759,55 @@ export default function CopilotPage() {
         : 'disconnected'
       : readinessToBadge(serviceHealth.asr);
 
-  const aiBadgeStatus =
-    isListening || appState === 'starting' || appState === 'stopping'
-      ? mockMode.openai
-        ? 'mock'
-        : isListening && analysisPaused
-        ? 'paused'
-        : isListening
-        ? 'connected'
-        : readinessToBadge(serviceHealth.openai)
-      : readinessToBadge(serviceHealth.openai);
+  const aiStatusView = aiView(
+    {
+      sessionActive,
+      mock: mockMode.openai,
+      paused: isListening && analysisPaused,
+      status: aiInfo.status,
+      detail: aiInfo.detail,
+      code: aiInfo.code,
+      waitingFor: aiInfo.waitingFor,
+      at: aiInfo.at,
+      nextRunAt: aiInfo.nextRunAt,
+      model: aiInfo.model,
+      requestedModel: aiInfo.requestedModel,
+      health: serviceHealth.openai,
+    },
+    now
+  );
+  const aiBadgeStatus = aiStatusView.badge;
+
+  const modelOptions = buildOptions(modelCatalog, openAiModel);
+  const costSummary = sessionCost(llmLogEntries, sessionId);
+  const projection = projectHourly({
+    entries: llmLogEntries,
+    sessionId,
+    model: openAiModel,
+    intervalMs: analysisIntervalMs,
+    paused: analysisPaused || !isListening,
+    estimatedInputChars: Math.min(
+      12000,
+      transcriptChunks.reduce((n, c) => n + c.text.length, 0)
+    ),
+  });
+  const costPrice = priceFor(openAiModel);
+  const costText = (() => {
+    const spent = costSummary.calls
+      ? `Session: ${formatUsd(costSummary.usd)} over ${costSummary.calls} call${
+          costSummary.calls === 1 ? '' : 's'
+        }${costSummary.unpricedCalls ? ` (${costSummary.unpricedCalls} unpriced)` : ''}`
+      : 'Session: $0 so far';
+    let rate: string;
+    if (!costPrice) rate = 'price unavailable for this model';
+    else if (projection.kind === 'paused') rate = isListening ? '$0/hour while paused' : 'no calls while idle';
+    else if (projection.kind === 'unavailable') rate = projection.reason;
+    else
+      rate = `about ${formatUsd(projection.usd)}/hour at ${Math.round(projection.callsPerHour)} calls/hour (${
+        projection.basis
+      })`;
+    return `${spent} · ${rate} · prices as of ${PRICES_AS_OF}`;
+  })();
 
   const micBadgeStatus =
     isListening
@@ -1512,6 +1834,14 @@ export default function CopilotPage() {
             <StatusBadge label="WS" status={wsConnected ? 'connected' : 'disconnected'} />
             <MicStatusBadge
               status={micBadgeStatus}
+              listening={isListening}
+              noSignal={noSignal}
+              test={micTest.state}
+              onTest={() => {
+                void micTest.start();
+              }}
+              onCancelTest={micTest.cancel}
+              onDismissTest={micTest.dismiss}
               devices={micDevices}
               selectedDeviceId={selectedMicDeviceId}
               activeDeviceLabel={activeMicLabel}
@@ -1525,18 +1855,28 @@ export default function CopilotPage() {
             <StatusBadge
               label="Diar"
               status={diarBadgeStatus}
-              onClick={handleToggleDiarization}
-              title={
-                !diarServerAvailable
-                  ? diarizationEnabled
-                    ? 'Diarization unavailable — add a Hugging Face key with Keys and set DIARIZATION_URL in server/.env'
-                    : 'Click to prefer diarization on (sidecar still needs DIARIZATION_URL)'
-                  : diarizationEnabled
-                  ? 'Click to turn off speaker diarization'
-                  : 'Click to turn on speaker diarization'
+              details={
+                <StatusDetails view={diarStatusView}>
+                  <button
+                    type="button"
+                    onClick={handleToggleDiarization}
+                    className="mt-1 px-2 py-1 rounded text-xs bg-gray-700 hover:bg-gray-600 text-gray-200"
+                    title={
+                      !diarServerAvailable
+                        ? 'The sidecar still needs a Hugging Face key and DIARIZATION_URL in server/.env'
+                        : undefined
+                    }
+                  >
+                    {diarizationEnabled ? 'Turn speaker labels off' : 'Turn speaker labels on'}
+                  </button>
+                </StatusDetails>
               }
             />
-            <StatusBadge label="AI" status={aiBadgeStatus} />
+            <StatusBadge
+              label="AI"
+              status={aiBadgeStatus}
+              details={<StatusDetails view={aiStatusView} />}
+            />
           </div>
 
           <button
@@ -1703,18 +2043,6 @@ export default function CopilotPage() {
             </div>
           </div>
         )}
-        {analysisWarning && (
-          <div className="px-3 py-1.5 bg-yellow-950 border border-yellow-800 rounded text-xs text-yellow-300 flex items-center justify-between gap-3">
-            <span>⚠ {analysisWarning}</span>
-            <button
-              onClick={() => setAnalysisWarning(null)}
-              className="text-yellow-600 hover:text-yellow-300 transition-colors shrink-0"
-              title="Dismiss"
-            >
-              ×
-            </button>
-          </div>
-        )}
         {(mockMode.deepgram || mockMode.openai || mockMode.diarization) && (
           <div className="px-3 py-1 bg-purple-950 border border-purple-800 rounded text-xs text-purple-300">
             Mock / disabled —{' '}
@@ -1736,23 +2064,102 @@ export default function CopilotPage() {
           <label className="text-xs text-gray-400 font-medium">
             Copilot Prompt
             <span className="ml-2 text-gray-600 font-normal">
-              — runs every ~3 s while listening · or use Run Now
+              — {sessionActive ? aiStatusView.lines[0] : 'runs automatically while listening'} · or use Run Now
             </span>
+            {aiNotice && <span className="ml-2 text-amber-300 font-normal">{aiNotice}</span>}
           </label>
           <div className="flex items-center gap-2 ml-auto">
             <select
-              value={openAiModel}
-              onChange={(event) => handleModelChange(event.target.value)}
-              disabled={isSummarizing}
-              className="bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-300 focus:outline-none focus:border-emerald-600 disabled:opacity-40"
-              title="Model used for live analysis and entire-call summaries"
+              value={analysisIntervalMs}
+              onChange={(event) => handleIntervalChange(Number(event.target.value))}
+              className="bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-300 focus:outline-none focus:border-emerald-600"
+              title="Minimum time between automatic analyses (including the silence trigger)"
             >
-              {OPENAI_MODELS.map((model) => (
-                <option key={model.id} value={model.id}>
-                  {model.label}
+              {ANALYSIS_INTERVALS.map((option) => (
+                <option key={option.ms} value={option.ms}>
+                  {option.label}
                 </option>
               ))}
             </select>
+            <select
+              value={customModelOpen ? '__custom__' : openAiModel}
+              onChange={(event) => {
+                if (event.target.value === '__custom__') {
+                  setCustomModelText('');
+                  setCustomModelOpen(true);
+                } else {
+                  setCustomModelOpen(false);
+                  handleModelChange(event.target.value);
+                }
+              }}
+              disabled={isSummarizing}
+              className="bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-300 focus:outline-none focus:border-emerald-600 disabled:opacity-40 max-w-[260px]"
+              title={`Model used for live analysis and entire-call summaries. ${catalogSummary(
+                modelCatalog,
+                modelCatalogLoading
+              )}`}
+            >
+              {(['openai', 'anthropic', 'xai'] as const).map((provider) => {
+                const group = modelOptions.filter((m) => m.provider === provider);
+                if (group.length === 0) return null;
+                return (
+                  <optgroup key={provider} label={PROVIDER_LABELS[provider]}>
+                    {group.map((model) => (
+                      <option key={model.id} value={model.id}>
+                        {optionLabel(model)}
+                      </option>
+                    ))}
+                  </optgroup>
+                );
+              })}
+              <option value="__custom__">Other model ID…</option>
+            </select>
+            <button
+              type="button"
+              onClick={() => void loadModelCatalog(true)}
+              disabled={modelCatalogLoading}
+              className="px-1.5 py-1 rounded text-xs bg-gray-800 hover:bg-gray-700 text-gray-300 disabled:opacity-40"
+              title={`Refresh model lists from your configured providers. ${catalogSummary(
+                modelCatalog,
+                modelCatalogLoading
+              )}`}
+            >
+              ↻
+            </button>
+            {customModelOpen && (
+              <form
+                className="flex items-center gap-1"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  const id = customModelText.trim();
+                  if (!isValidModelId(id)) return;
+                  handleModelChange(id);
+                  setCustomModelOpen(false);
+                }}
+              >
+                <input
+                  value={customModelText}
+                  onChange={(event) => setCustomModelText(event.target.value)}
+                  placeholder="exact API model ID"
+                  autoFocus
+                  className="bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-200 w-44 focus:outline-none focus:border-emerald-600"
+                />
+                <button
+                  type="submit"
+                  disabled={!isValidModelId(customModelText.trim())}
+                  className="px-2 py-1 rounded text-xs bg-emerald-700 hover:bg-emerald-600 text-white disabled:opacity-40"
+                >
+                  Use
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCustomModelOpen(false)}
+                  className="px-2 py-1 rounded text-xs bg-gray-800 text-gray-300"
+                >
+                  Cancel
+                </button>
+              </form>
+            )}
             {savedPrompts.length > 0 && (
               <select
                 value=""
@@ -1802,6 +2209,7 @@ export default function CopilotPage() {
           rows={2}
           className="w-full bg-gray-800 border border-gray-700 rounded px-3 py-2 text-sm text-gray-200 placeholder-gray-600 resize-none focus:outline-none focus:border-emerald-600 transition-colors"
         />
+        <div className="text-xs text-gray-500">{costText}</div>
         {summaryMessage && (
           <div className="text-xs text-indigo-300">{summaryMessage}</div>
         )}
@@ -1851,6 +2259,7 @@ export default function CopilotPage() {
                   onUnmerge={handleUnmergeSpeaker}
                   selectedSpeaker={speakerFilter}
                   onSelectSpeaker={setSpeakerFilter}
+                  micDeviceId={selectedMicDeviceId}
                 />
               </Panel>
               <ResizeHandle axis="y" />
@@ -1913,6 +2322,12 @@ export default function CopilotPage() {
                   onMergeSpeaker={handleMergeSpeaker}
                   speakerFilter={speakerFilter}
                   onClearSpeakerFilter={() => setSpeakerFilter(null)}
+                  diarizationRunning={diar.lastSuccessAt !== null}
+                  onEditChunk={handleEditChunk}
+                  onRestoreChunk={handleRestoreChunk}
+                  onChangeChunkSpeaker={handleChangeChunkSpeaker}
+                  onAutoChunkSpeaker={handleAutoChunkSpeaker}
+                  correctionMessage={correctionMessage}
                 />
               </Panel>
             </PanelGroup>

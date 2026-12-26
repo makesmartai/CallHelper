@@ -1,13 +1,14 @@
 {
   "name": "call-copilot-server",
   "version": "1.0.0",
-  "description": "Call Copilot — backend (transcription + diarization + LLM analysis)",
+  "description": "Call Copilot \u2014 backend (transcription + diarization + LLM analysis)",
   "license": "MIT",
   "main": "dist/index.js",
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
-    "start": "node dist/index.js"
+    "start": "node dist/index.js",
+    "test": "tsc && node --test test/*.test.cjs"
   },
   "dependencies": {
     "@deepgram/sdk": "^5.0.0",

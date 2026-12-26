@@ -79,6 +79,76 @@ router.get('/:id/autosave', (req: Request, res: Response) => {
   }
 });
 
+const SESSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// PATCH /sessions/:id/chunks/:chunkId — correct one line of a saved session
+router.patch('/:id/chunks/:chunkId', (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id);
+    const chunkId = Number(req.params.chunkId);
+    if (!SESSION_ID_PATTERN.test(id) || !Number.isInteger(chunkId)) {
+      return res.status(400).json({ error: 'Invalid session or line id' });
+    }
+    const filePath = path.join(config.sessionDir, `${id}.json`);
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'Session not found' });
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const data = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+    const chunks: Array<Record<string, unknown>> = Array.isArray(data.transcriptChunks)
+      ? data.transcriptChunks
+      : [];
+    const chunk = chunks.find((c) => c.id === chunkId);
+    if (!chunk) {
+      return res.status(404).json({ error: 'Line not found in this session' });
+    }
+    if (typeof body.previousText !== 'string' || body.previousText !== chunk.text) {
+      return res.status(409).json({ error: 'The saved line no longer matches' });
+    }
+
+    const joinedBefore = chunks.map((c) => String(c.text ?? '')).join(' ');
+
+    if (body.restore === true) {
+      if (typeof chunk.originalText === 'string') chunk.text = chunk.originalText;
+      delete chunk.originalText;
+      delete chunk.edited;
+    } else if (typeof body.text === 'string') {
+      const text = body.text.trim().slice(0, 20000);
+      if (text.length === 0) {
+        return res.status(400).json({ error: 'Transcript text cannot be empty' });
+      }
+      if (text !== chunk.text) {
+        const original = typeof chunk.originalText === 'string' ? chunk.originalText : chunk.text;
+        chunk.text = text;
+        if (text === original) {
+          delete chunk.originalText;
+          delete chunk.edited;
+        } else {
+          chunk.originalText = original;
+          chunk.edited = true;
+        }
+      }
+    }
+
+    if (body.autoSpeaker === true) {
+      delete chunk.speakerLocked;
+    } else if (typeof body.speaker === 'string' || body.speaker === null) {
+      chunk.speaker = typeof body.speaker === 'string' ? body.speaker.trim().slice(0, 80) || null : null;
+      chunk.speakerLocked = true;
+      delete chunk.confidence;
+      delete chunk.confidenceReason;
+    }
+
+    if (data.finalTranscript === joinedBefore) {
+      data.finalTranscript = chunks.map((c) => String(c.text ?? '')).join(' ');
+    }
+    fs.writeFileSync(filePath, JSON.stringify(data, null, 2));
+    return res.json({ ok: true });
+  } catch {
+    return res.status(500).json({ error: 'Failed to update session' });
+  }
+});
+
 // GET /sessions/:id — retrieve a single session
 router.get('/:id', (req: Request, res: Response) => {
   try {

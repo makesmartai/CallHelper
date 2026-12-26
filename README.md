@@ -151,8 +151,36 @@ pipeline.
 - **Summarize Entire Call** processes the complete transcript instead of the
   rolling 3,000-character live-analysis window. Choose GPT-5.6 Terra, Sol, or
   Luna from the model menu to trade off quality, speed, and cost.
-- During silence (≥ 3 s) the client auto-triggers one analysis pass so the
-  copilot "catches up" at natural breaks.
+- During silence (≥ 3 s) the server queues one analysis pass so the copilot
+  "catches up" at natural breaks. It still respects the cadence setting.
+- **Models**: the model menu is built from a built-in list plus a live list
+  from each provider whose key is set (`GET /models` on the backend, which
+  calls OpenAI, Anthropic and xAI `/v1/models` with pagination, a 10-minute
+  cache, and a 24-hour limit on stale lists). ↻ refreshes it. If listing fails
+  you keep the built-in list, and "Other model ID…" accepts any exact API ID
+  (`claude-` goes to Anthropic, `grok-` to xAI, everything else to OpenAI).
+  Your saved selection is never dropped. Keys stay on the server.
+- **Cadence**: the interval menu (3 s, 10 s, 30 s, 60 s) next to the model
+  picker is the minimum gap between automatic analyses, silence included.
+  Run Now ignores it. The choice is remembered in `localStorage`.
+- **Cost**: the line under the prompt shows the session spend from logged token
+  usage and an hourly projection (measured after 3 calls, estimated before).
+  Prices are built in (`client/src/lib/analysisCost.ts`, as of 2026-12-26) and
+  show "price unavailable" for unknown models. Paused sessions show $0/hour.
+- **Status badges**: click Diar or AI for details. Diar shows Starting,
+  Active, Retrying (with a countdown), or Error with the last error and what to
+  do. AI separates Paused, Waiting (with the reason), Running, and Error.
+- **Mic**: the Mic badge has a level meter while listening and a 5-second input
+  test while idle. "No signal" appears after 10 s of silence on the input.
+- **Corrections**: hover a transcript line to edit its text or change its
+  speaker. Manual speakers are locked ("Set by you") and diarization will not
+  overwrite them; choose Auto to unlock. Uncertain and unassigned lines are
+  flagged, and "N to review" jumps to them. Edits are saved with the session.
+- When you press Stop, the server runs a final analysis pass on the remaining
+  text. Exports are now version 5 (older versions still import).
+- Restart the speaker sidecar after updating; it now returns voice-match
+  similarity used for the confidence tiers.
+- Tests: `cd server && npm test`, `cd client && npm test`.
 - **↓ Export** writes the current session (transcript + analysis + LLM
   log) to a JSON file you can re-load with **↑ Import**.
 - **↓ WAV** downloads the raw audio you streamed during this session,
@@ -244,6 +272,7 @@ CallHelper/
 | `GET` | `/sessions` | list saved sessions |
 | `GET` | `/sessions/:id` | fetch one session |
 | `GET` | `/llm-logs?sessionId=…` | LLM call log (SQLite-backed) |
+| `PATCH` | `/sessions/:id/chunks/:chunkId` | correct a saved line's text or speaker |
 | `WS`  | `/copilot-ws` | audio stream + control messages |
 
 ---

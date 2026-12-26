@@ -17,6 +17,18 @@
 
 import { config } from '../config';
 import { getKey } from '../lib/runtimeKeys';
+import { sanitizeMessage } from '../lib/llmErrors';
+import type { ConfidenceTier } from '../lib/transcriptBuffer';
+
+let activePasses = 0;
+
+export function activeDiarizationPasses(): number {
+  return activePasses;
+}
+
+export type DiarOutcome =
+  | { ok: true; result: DiarResult }
+  | { ok: false; code: string; message: string };
 
 // Sends the Hugging Face token to the sidecar. The sidecar only loads the
 // pyannote model on its next /diarize call, so this is cheap, and it is a
@@ -51,6 +63,7 @@ export interface DiarResult {
   num_speakers: number;
   took_ms: number;
   speaker_embeddings: Record<string, number[]>;
+  speaker_match?: Record<string, number>;
 }
 
 interface Centroid {
@@ -71,6 +84,10 @@ export class DiarizationClient {
     this.centroids.clear();
   }
 
+  reserveLabel(): string {
+    return `Speaker ${this.nextSpeakerNumber++}`;
+  }
+
   enabled(): boolean {
     return config.useDiarization;
   }
@@ -78,12 +95,26 @@ export class DiarizationClient {
   // POST the WAV to the sidecar. `windowStartSeconds` is the session-time
   // offset of `wav`'s start (0 for the whole-session/final pass) — segment
   // times in the response are shifted by it so callers always get
-  // session-absolute times. Returns null on any failure so the caller can
-  // keep going (transcript-only mode).
-  async diarize(wav: Buffer, windowStartSeconds = 0): Promise<DiarResult | null> {
-    if (!config.useDiarization) return null;
+  // session-absolute times. Failures are returned (never thrown) with a code
+  // and a user-facing message so the caller can keep going transcript-only.
+  async diarize(
+    wav: Buffer,
+    windowStartSeconds = 0,
+    opts?: { timeoutMs?: number }
+  ): Promise<DiarOutcome> {
+    if (!config.useDiarization) {
+      return {
+        ok: false,
+        code: 'not_configured',
+        message: 'Diarization needs DIARIZATION_URL and a Hugging Face key.',
+      };
+    }
 
     const url = `${config.diarizationUrl.replace(/\/$/, '')}/diarize`;
+    const timeoutMs = opts?.timeoutMs ?? 60000;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    activePasses++;
 
     try {
       const form = new FormData();
@@ -95,13 +126,25 @@ export class DiarizationClient {
         form.append('known_speakers', JSON.stringify(knownSpeakers));
       }
 
-      const res = await fetch(url, { method: 'POST', body: form });
+      const res = await fetch(url, { method: 'POST', body: form, signal: controller.signal });
       if (!res.ok) {
         const body = await res.text().catch(() => '');
         console.warn(
           `[Diarization] sidecar returned ${res.status} ${res.statusText}: ${body.slice(0, 200)}`
         );
-        return null;
+        if (/HF_TOKEN|hugging ?face|use_auth_token|gated/i.test(body)) {
+          return {
+            ok: false,
+            code: 'auth',
+            message:
+              'The Hugging Face token is missing or was not accepted. Re-enter it in Keys and accept the model terms.',
+          };
+        }
+        return {
+          ok: false,
+          code: `http_${res.status}`,
+          message: `Speaker sidecar returned ${res.status}: ${sanitizeMessage(body, 140)}`,
+        };
       }
       const json = (await res.json()) as DiarResult;
 
@@ -137,11 +180,26 @@ export class DiarizationClient {
         }
       }
 
-      return json;
+      return { ok: true, result: json };
     } catch (err) {
+      const aborted = controller.signal.aborted;
       const message = err instanceof Error ? err.message : String(err);
       console.warn(`[Diarization] sidecar call failed: ${message}`);
-      return null;
+      if (aborted) {
+        return {
+          ok: false,
+          code: 'timeout',
+          message: `Speaker labeling timed out after ${Math.round(timeoutMs / 1000)} s.`,
+        };
+      }
+      return {
+        ok: false,
+        code: 'unreachable',
+        message: `Cannot reach the speaker sidecar (${sanitizeMessage(message, 100)}). Check that it is running.`,
+      };
+    } finally {
+      clearTimeout(timer);
+      activePasses--;
     }
   }
 
@@ -197,4 +255,57 @@ export function pickSpeakerForRange(
   }
 
   return bestSpeaker;
+}
+
+export interface SpeakerPick {
+  speaker: string | null;
+  tier: ConfidenceTier;
+  reason: string | null;
+  coverage: number;
+}
+
+export function pickSpeakerWithConfidence(
+  segments: DiarSegment[],
+  audioStart: number,
+  audioEnd: number,
+  matches?: Record<string, number>
+): SpeakerPick {
+  const duration = audioEnd - audioStart;
+  if (!(duration > 0)) {
+    return { speaker: null, tier: 'unassigned', reason: 'This line has no timing information.', coverage: 0 };
+  }
+
+  const totals = new Map<string, number>();
+  for (const seg of segments) {
+    const overlap = Math.max(0, Math.min(audioEnd, seg.end) - Math.max(audioStart, seg.start));
+    if (overlap > 0) totals.set(seg.speaker, (totals.get(seg.speaker) ?? 0) + overlap);
+  }
+
+  const ranked = [...totals.entries()].sort((a, b) => b[1] - a[1]);
+  if (ranked.length === 0) {
+    return { speaker: null, tier: 'unassigned', reason: 'No speech was detected for this line.', coverage: 0 };
+  }
+
+  const [speaker, best] = ranked[0];
+  const second = ranked[1]?.[1] ?? 0;
+  const coverage = Math.min(1, best / duration);
+
+  let tier: ConfidenceTier = 'likely';
+  let reason: string | null = null;
+  const sim = matches?.[speaker];
+  if (duration < 0.6) {
+    tier = 'uncertain';
+    reason = 'This line is too short to match a voice reliably.';
+  } else if (second > 0 && second >= best * 0.3) {
+    tier = 'uncertain';
+    reason = 'Two voices overlap this line.';
+  } else if (coverage < 0.5) {
+    tier = 'uncertain';
+    reason = 'This speaker is only detected for part of this line.';
+  } else if (typeof sim === 'number' && sim < 0.7) {
+    tier = 'uncertain';
+    reason = 'The voice match is weak.';
+  }
+
+  return { speaker, tier, reason, coverage };
 }

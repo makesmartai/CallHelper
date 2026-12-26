@@ -13,10 +13,11 @@ import http from 'http';
 import { WebSocketServer } from 'ws';
 import { config } from './config';
 import { isKeyName, keyStatus, setKey } from './lib/runtimeKeys';
-import { syncHuggingFaceToken } from './services/diarization';
+import { activeDiarizationPasses, syncHuggingFaceToken } from './services/diarization';
 import { ClientSocketHandler } from './ws/clientSocket';
 import sessionsRouter from './routes/sessions';
 import llmLogsRouter from './routes/llmLogs';
+import modelsRouter from './routes/models';
 
 const app = express();
 app.use(cors());
@@ -27,6 +28,7 @@ app.get('/health', async (_req, res) => {
 
   let sidecarOk = false;
   let sidecarDetail: string | null = null;
+  let sidecarBusy = false;
 
   if (config.sidecarConfigured) {
     const controller = new AbortController();
@@ -47,7 +49,13 @@ app.get('/health', async (_req, res) => {
         sidecarDetail = `sidecar HTTP ${response.status}`;
       }
     } catch (err) {
-      sidecarDetail = err instanceof Error ? err.message : String(err);
+      if (activeDiarizationPasses() > 0) {
+        sidecarOk = true;
+        sidecarBusy = true;
+        sidecarDetail = 'busy updating speaker labels';
+      } else {
+        sidecarDetail = err instanceof Error ? err.message : String(err);
+      }
     } finally {
       clearTimeout(timer);
     }
@@ -86,6 +94,7 @@ app.get('/health', async (_req, res) => {
       openai: { status: openaiStatus },
       diarization: {
         status: diarizationStatus,
+        busy: sidecarBusy,
         detail: sidecarDetail,
       },
     },
@@ -113,6 +122,7 @@ app.post('/keys', async (req, res) => {
 
 app.use('/sessions', sessionsRouter);
 app.use('/llm-logs', llmLogsRouter);
+app.use('/models', modelsRouter);
 
 app.post('/enroll', express.raw({ type: 'audio/wav', limit: '10mb' }), async (req: express.Request, res: express.Response) => {
   const name = req.query.name as string;

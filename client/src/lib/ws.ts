@@ -6,6 +6,7 @@
 // ---------------------------------------------------------------------------
 
 import { ServerMessage, ClientMessage } from './types';
+import { LevelStats } from './micLevel';
 
 const WS_PATH = '/copilot-ws';
 
@@ -212,12 +213,15 @@ const TARGET_SAMPLE_RATE = 16000;
 
 export interface AudioCapture {
   stop: () => void;
+  isTrackLive: () => boolean;
   deviceId: string;
   deviceLabel: string;
 }
 
 export interface AudioCaptureOptions {
   deviceId?: string;
+  onLevel?: (stats: LevelStats) => void;
+  onTrackEnded?: () => void;
 }
 
 export async function startAudioCapture(
@@ -272,8 +276,35 @@ export async function startAudioCapture(
   const source = audioContext.createMediaStreamSource(stream);
   const workletNode = new AudioWorkletNode(audioContext, 'pcm-processor');
 
+  const onLevel = options?.onLevel;
+  let levelSum = 0;
+  let levelCount = 0;
+  let levelPeak = 0;
+  let levelLastEmit = 0;
+
   workletNode.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
+    if (onLevel) {
+      const samples = new Int16Array(event.data, 0, Math.floor(event.data.byteLength / 2));
+      for (let i = 0; i < samples.length; i++) {
+        const v = Math.abs(samples[i]) / 32768;
+        levelSum += v * v;
+        if (v > levelPeak) levelPeak = v;
+      }
+      levelCount += samples.length;
+      const now = performance.now();
+      if (now - levelLastEmit >= 80 && levelCount > 0) {
+        onLevel({ rms: Math.sqrt(levelSum / levelCount), peak: levelPeak });
+        levelSum = 0;
+        levelCount = 0;
+        levelPeak = 0;
+        levelLastEmit = now;
+      }
+    }
     onChunk(event.data);
+  };
+
+  track.onended = () => {
+    options?.onTrackEnded?.();
   };
 
   // Connect graph: source → workletNode → silent gain → destination
@@ -288,7 +319,9 @@ export async function startAudioCapture(
   return {
     deviceId,
     deviceLabel,
+    isTrackLive: () => track.readyState === 'live' && !track.muted,
     stop: () => {
+      track.onended = null;
       workletNode.port.onmessage = null;
       workletNode.disconnect();
       source.disconnect();

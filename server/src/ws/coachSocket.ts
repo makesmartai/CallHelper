@@ -49,10 +49,11 @@ export function coachSocket(ws: WebSocket) {
     try {
       const pcm = Buffer.concat(blocks),
         offset = (received - bytes) / 32000;
-      const result = await labels.diarize(wrapPcmAsWav(pcm, 16000, 1, 16), offset);
+      const outcome = await labels.diarize(wrapPcmAsWav(pcm, 16000, 1, 16), offset);
       if (!active || version !== revision) return;
-      if (!result)
+      if (!outcome.ok)
         return fail('Speaker labeling failed. Check pyannote access and the local sidecar.');
+      const result = outcome.result;
       const data = snapshot(pcm, offset, result.segments, words, me);
       const known = !!me && data.speakers.includes(me);
       send({ type: 'report', ...data, me, cue: known ? localCue(data, me) : null });
