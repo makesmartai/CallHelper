@@ -154,9 +154,10 @@ fi
 SERVER_PID=""
 CLIENT_PID=""
 DIAR_PID=""
+OPEN_PID=""
 
 cleanup() {
-  for pid in "$SERVER_PID" "$CLIENT_PID" "$DIAR_PID"; do
+  for pid in "$SERVER_PID" "$CLIENT_PID" "$DIAR_PID" "$OPEN_PID"; do
     if [[ -n "$pid" ]]; then
       kill "$pid" 2>/dev/null || true
     fi
@@ -213,6 +214,23 @@ fi
 echo ""
 echo "Press Ctrl+C to stop."
 echo ""
+
+if [[ "${OPEN_BROWSER:-1}" != "0" ]] && command -v open >/dev/null 2>&1; then
+  (
+    app_url="http://localhost:${CLIENT_PORT:-8877}"
+    api_url="http://localhost:${PORT:-8878}/health"
+    for _ in {1..60}; do
+      if curl -s -o /dev/null --max-time 5 "$app_url" &&
+         curl -s -o /dev/null --max-time 5 "$api_url"; then
+        open "$app_url"
+        exit 0
+      fi
+      sleep 0.5
+    done
+    echo "Browser not opened: servers were not ready in time. Visit $app_url" >&2
+  ) &
+  OPEN_PID=$!
+fi
 
 while kill -0 "$SERVER_PID" 2>/dev/null && kill -0 "$CLIENT_PID" 2>/dev/null; do
   sleep 0.3

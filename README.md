@@ -135,6 +135,10 @@ This boots three processes in one terminal:
 <http://localhost:8877>, click **Start**, and grant the mic. Do not
 port-forward these ports to the internet; the server has no auth.
 
+The browser opens automatically once the backend and Vite respond. Set
+`OPEN_BROWSER=0` (e.g. `OPEN_BROWSER=0 ./start.sh`, or in `server/.env`)
+to turn this off.
+
 The first call after a cold start takes a few extra seconds because
 pyannote downloads + loads the model. Subsequent calls reuse the loaded
 pipeline.
