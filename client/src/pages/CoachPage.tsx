@@ -1,3 +1,4 @@
+import { Resources } from '../components/Resources';
 import { useEffect, useRef, useState } from 'react';
 import { loadSavedKeys, postKeys } from '../lib/apiKeys';
 
@@ -215,6 +216,7 @@ export default function CoachPage() {
           <h1 className="text-2xl font-semibold tracking-tight">Personal coach</h1>
         </div>
         <div className="flex items-center gap-3">
+          <Resources />
           {!idle && (
             <span className="text-sm text-slate-300">
               {live ? '● Listening' : phase === 'muted' ? 'Muted' : 'Connecting…'}

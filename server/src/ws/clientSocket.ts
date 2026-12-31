@@ -26,6 +26,7 @@ import {
 import { TranscriptBuffer, TranscriptChunk, ConfidenceTier } from '../lib/transcriptBuffer';
 import { AnalysisError, classifyLlmError } from '../lib/llmErrors';
 import { decideAutoRun, normalizeInterval, WaitReason } from '../lib/cadence';
+import { recordAutosave } from '../lib/resources';
 import { SessionAudioBuffer } from '../lib/audioBuffer';
 import { isValidModelId, providerForModel, Provider } from '../lib/modelCatalog';
 
@@ -538,12 +539,14 @@ export class ClientSocketHandler {
     const jsonPath = path.join(config.sessionDir, `${this.sessionId}.autosave.json`);
 
     try {
+      const started = performance.now();
       fs.mkdirSync(config.sessionDir, { recursive: true });
       fs.writeFileSync(jsonPath, JSON.stringify(sessionData, null, 2));
       if (hasAudio) {
         const wavPath = path.join(config.sessionDir, `${this.sessionId}.autosave.wav`);
         fs.writeFileSync(wavPath, this.audioBuffer.toWav());
       }
+      recordAutosave(performance.now() - started, this.audioBuffer.byteLength());
       if (options?.disconnect) {
         console.log(`[Session] Emergency autosave written: ${jsonPath}`);
       }

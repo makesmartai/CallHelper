@@ -1,3 +1,4 @@
+import { Resources } from '../components/Resources';
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
 import { TranscriptPanel } from '../components/TranscriptPanel';
@@ -1879,6 +1880,7 @@ export default function CopilotPage() {
             />
           </div>
 
+          <Resources />
           <button
             type="button"
             onClick={() => {
