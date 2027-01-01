@@ -9,7 +9,7 @@
 // ---------------------------------------------------------------------------
 
 import WebSocket from 'ws';
-import { v4 as uuidv4 } from 'uuid';
+import { randomUUID } from 'crypto';
 import path from 'path';
 import fs from 'fs';
 import OpenAI from 'openai';
@@ -148,7 +148,7 @@ export class ClientSocketHandler {
   private userNotes = '';
 
   constructor(ws: WebSocket) {
-    this.sessionId = uuidv4();
+    this.sessionId = randomUUID();
     this.ws = ws;
     this.transcription = config.useLocalWhisper
       ? new WhisperLocalService()
@@ -367,7 +367,7 @@ export class ClientSocketHandler {
     }
 
     console.log(`[WS] ${this.sessionId} — starting copilot session`);
-    this.sessionId = uuidv4();
+    this.sessionId = randomUUID();
     this.sessionStartedAt = Date.now();
     // Note: analysisPaused is NOT reset here — it reflects the client's
     // current preference, which the client resends on session_started.

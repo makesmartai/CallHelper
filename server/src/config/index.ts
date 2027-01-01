@@ -2,7 +2,7 @@ import dotenv from 'dotenv';
 import path from 'path';
 import { getKey } from '../lib/runtimeKeys';
 
-dotenv.config({ path: path.resolve(__dirname, '../../server/.env') });
+dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
 // Keys and key-derived flags are getters so browser-entered keys (see
 // lib/runtimeKeys.ts) are read at the moment they are used.

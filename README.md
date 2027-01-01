@@ -30,8 +30,9 @@ prompt against the rolling transcript every few seconds.
 
 ## Prerequisites
 
-- Node.js ≥ 18 and npm ≥ 9
-- Python ≥ 3.10 (for diarization or local transcription)
+- Node.js ≥ 22 and npm ≥ 9
+- [uv](https://docs.astral.sh/uv/) with `uv sync --check` support for
+  `--install` and the sidecar. It can install Python 3.14 if needed.
 - Apple Silicon (only if you want the local Parakeet MLX transcription
   fallback)
 - Optional API keys:
@@ -52,28 +53,50 @@ transcript just shows "Speaker ?".
 ./start.sh --install
 ```
 
-This installs `server/`, `client/`, and (if Python is available) creates
-`server/diarization/.venv` with `pyannote.audio`.
+This does the following:
+
+1. If `server/.env` doesn’t exist yet, it creates it from
+   `server/.env.example` (mode 600) and asks whether you want to enter API
+   keys. Each key is optional, input is hidden, and Enter skips a key. An
+   existing `server/.env` is never changed. It also copies
+   `client/.env.example` to `client/.env` if that file is missing.
+2. Recreates both `node_modules` directories from their lockfiles with
+   `npm ci --ignore-scripts`, then runs `npm rebuild esbuild --offline`.
+   SQLite uses the native binary bundled with `better-sqlite3`.
+3. Runs `uv sync --locked` in `server/diarization/` to create its `.venv`
+   (Python 3.14, `pyannote.audio`) from `uv.lock`.
+
+On upgrade, rerun `./start.sh --install`. Normal startup checks the Python
+pin and the installed packages against `uv.lock` offline. If the environment
+is missing or stale, the app starts without the sidecar.
 
 ### Hugging Face setup (one-time, for diarization)
 
 1. Sign in at <https://huggingface.co/>.
 2. Generate a read-only token: <https://hf.co/settings/tokens>.
-3. Accept the model terms on
-   <https://hf.co/pyannote/speaker-diarization-3.1> (one button click).
+3. Accept the terms for [diarization 3.1](https://hf.co/pyannote/speaker-diarization-3.1),
+   [segmentation 3.0](https://hf.co/pyannote/segmentation-3.0) and
+   [Community-1](https://hf.co/pyannote/speaker-diarization-community-1).
+   See the [sidecar setup](server/diarization/README.md) for the files used by pyannote 4.
 
 ---
 
 ## Configure
+
+`./start.sh --install` creates `server/.env` and `client/.env` for you. To
+create them by hand instead:
 
 ```bash
 cp server/.env.example server/.env
 cp client/.env.example client/.env
 ```
 
-Those copies are gitignored. The committed examples use empty keys. The
-committed examples use empty keys. Do not commit `.git_bad/`, session
-files, or audio under `server/data/`.
+Those copies are gitignored. The committed examples use empty keys. Do not
+commit `.git_bad/`, session files, or audio under `server/data/`.
+
+`server/.env` is loaded by the Node server (dotenv), by the Python sidecar
+(python-dotenv, so `uv run service.py` works on its own), and by `start.sh`.
+Variables already set in the environment win over `.env`.
 
 `server/.env`:
 
@@ -86,6 +109,7 @@ ANTHROPIC_API_KEY=...
 XAI_API_KEY=...
 
 # Pyannote sidecar
+DIARIZATION_PORT=8879
 DIARIZATION_URL=http://127.0.0.1:8879
 HF_TOKEN=hf_xxxxxxxxxxxxxxxxxxxx
 DIARIZATION_INTERVAL_MS=10000
@@ -93,6 +117,11 @@ DIARIZATION_INTERVAL_MS=10000
 # Optional local ASR model, used when DEEPGRAM_API_KEY is absent
 PARAKEET_MODEL=mlx-community/parakeet-tdt-0.6b-v2
 ```
+
+For a custom local sidecar port, set both `DIARIZATION_PORT=9000` (Python
+listener) and `DIARIZATION_URL=http://127.0.0.1:9000` (backend destination).
+Overriding one does not change the other. A blank URL disables backend
+access to the sidecar, including local transcription.
 
 ### API keys
 
@@ -126,8 +155,7 @@ same-origin `/copilot-ws`, and Vite proxies that to `PORT` from
 
 This boots three processes in one terminal:
 
-1. **Python pyannote sidecar** on port 8879 (skipped if its venv
-   doesn't exist).
+1. **Python pyannote sidecar** on port 8879 when its environment passes validation.
 2. **Node backend** on port 8878.
 3. **Vite dev server** on port 8877.
 
@@ -211,8 +239,8 @@ Browser (React + Vite)            Node backend (Express + ws)            Python 
 | Tier | Port | Tech |
 | --- | --- | --- |
 | Frontend | 8877 | React + Vite + Tailwind |
-| Backend  | 8878 | Node 18+, Express, `ws`, OpenAI SDK, Deepgram SDK |
-| Diarization | 8879 | Python 3.10+, FastAPI, `pyannote.audio`, PyTorch |
+| Backend  | 8878 | Node 22+, Express, `ws`, OpenAI SDK, direct Deepgram WebSocket |
+| Diarization | 8879 | Python 3.14 (uv), FastAPI, `pyannote.audio`, PyTorch |
 
 Periodic diarization covers the last `DIARIZATION_WINDOW_SECONDS` of audio
 (default 120 s) every `DIARIZATION_INTERVAL_MS` (default 10 s). Speaker
@@ -260,7 +288,7 @@ CallHelper/
     │
     ├── diarization/            # Python pyannote sidecar (FastAPI)
     │   ├── service.py
-    │   ├── requirements.txt
+    │   ├── pyproject.toml      # deps; uv.lock pins them, .python-version = 3.14
     │   └── README.md
     │
     └── data/                   # gitignored — sessions + LLM call log
