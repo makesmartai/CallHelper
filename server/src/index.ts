@@ -7,6 +7,7 @@
 // ---------------------------------------------------------------------------
 
 import { coachSocket } from './ws/coachSocket';
+import { resources } from './lib/resources';
 import express from 'express';
 import cors from 'cors';
 import http from 'http';
@@ -22,6 +23,15 @@ import modelsRouter from './routes/models';
 const app = express();
 app.use(cors());
 app.use(express.json());
+
+app.get('/health/resources', async (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    res.json(await resources());
+  } catch {
+    res.status(503).json({ error: 'Resource counters unavailable' });
+  }
+});
 
 app.get('/health', async (_req, res) => {
   type ServiceStatus = 'ready' | 'mock' | 'disabled' | 'error';

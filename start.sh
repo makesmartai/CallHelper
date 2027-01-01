@@ -187,7 +187,7 @@ else
 fi
 
 # 2. Node backend
-( cd server && exec npm run dev ) &
+( cd server && export COPILOT_LAUNCHER_PID="$$" COPILOT_SIDECAR_PID="$DIAR_PID" && exec npm run dev ) &
 SERVER_PID=$!
 
 # 3. Vite frontend.

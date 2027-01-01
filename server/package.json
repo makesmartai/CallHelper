@@ -11,7 +11,6 @@
     "test": "tsc && node --test test/*.test.cjs"
   },
   "dependencies": {
-    "@deepgram/sdk": "^5.0.0",
     "better-sqlite3": "^12.8.0",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",

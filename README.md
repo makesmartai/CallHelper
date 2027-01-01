@@ -300,6 +300,25 @@ CallHelper/
 
 ---
 
+## Monitoring long calls
+
+Open **Resources** in either call header. Leave it open to track the change in
+resident memory. CPU needs two samples, about three seconds apart. Closing
+the dialog stops polling. Start with `npm start` to include the local dev
+servers and speech worker. The worker row is part of the app total.
+Standalone or restricted servers report backend usage only.
+
+Compare app usage with the whole host. High load or memory pressure can
+come from other apps. macOS reports its memory pressure level directly.
+Linux flags available RAM below 10%. The last successful server autosave
+shows the time spent preparing and writing the snapshot and the size of
+the buffered PCM audio across the most recent save on this server.
+The default interval is 20 seconds. Watch for longer writes as calls grow.
+
+Like the health check, `GET /health/resources` is accessible to clients
+that can reach the backend. It returns aggregate readings without process
+names, IDs or call content.
+
 ## Troubleshooting
 
 - **Diarization disabled / Diar badge says "Offline":**
