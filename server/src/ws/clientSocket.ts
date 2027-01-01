@@ -101,6 +101,7 @@ export class ClientSocketHandler {
   private diarizer: DiarizationClient;
 
   private isSessionActive = false;
+  private starting: DeepgramService | WhisperLocalService | null = null;
   private sessionStartedAt: number | null = null;
   // AI analysis is OFF by default — the user opts in via the Resume button
   // (or fires a single pass via Run Now / force_analysis). The client also
@@ -360,7 +361,7 @@ export class ClientSocketHandler {
   // Session lifecycle
   // ---------------------------------------------------------------------------
   private async startSession(startChunkId = 1): Promise<void> {
-    if (this.isSessionActive) {
+    if (this.isSessionActive || this.starting) {
       console.warn(`[WS] ${this.sessionId} — start_session called while already active`);
       return;
     }
@@ -384,7 +385,10 @@ export class ClientSocketHandler {
     // Keys can change between sessions, so pick services and LLM clients now.
     this.llmClients = null;
     this.transcription = config.useLocalWhisper ? new WhisperLocalService() : new DeepgramService();
-    const tokenError = await syncHuggingFaceToken();
+    const service = this.transcription;
+    this.starting = service;
+    const tokenError = await syncHuggingFaceToken(AbortSignal.timeout(3000));
+    if (this.starting !== service) return;
     if (tokenError) {
       console.warn(`[WS] ${this.sessionId} — Hugging Face token not sent to sidecar: ${tokenError}`);
     }
@@ -392,15 +396,19 @@ export class ClientSocketHandler {
     try {
       const serviceName = config.useLocalWhisper ? 'WhisperLocal' : 'Deepgram';
       console.log(`[WS] ${this.sessionId} — connecting ${serviceName}...`);
-      await this.transcription.start(
+      await service.start(
         (chunk) => this.onTranscript(chunk),
         (status) => {
           console.log(`[WS] ${this.sessionId} — ${serviceName} status: ${status}`);
           this.send({ type: 'status', service: 'deepgram', status });
         }
       );
+      if (this.starting !== service) return;
+      this.starting = null;
       console.log(`[WS] ${this.sessionId} — ${serviceName} connected OK`);
     } catch (err) {
+      if (this.starting !== service) return;
+      this.starting = null;
       const serviceName = config.useLocalWhisper ? 'WhisperLocal' : 'Deepgram';
       const message = err instanceof Error ? err.message : String(err);
       console.error(`[WS] ${this.sessionId} — ${serviceName} connect FAILED:`, message);
@@ -442,6 +450,12 @@ export class ClientSocketHandler {
   }
 
   private async stopSession(): Promise<void> {
+    if (this.starting) {
+      const service = this.starting;
+      this.starting = null;
+      await service.stop();
+      return;
+    }
     if (!this.isSessionActive) return;
 
     console.log(`[WS] ${this.sessionId} — stopping session`);
@@ -1249,6 +1263,7 @@ export class ClientSocketHandler {
   }
 
   private async onDisconnect(): Promise<void> {
+    if (this.starting) return this.stopSession();
     if (!this.isSessionActive) return;
 
     this.stopAutosaveLoop();

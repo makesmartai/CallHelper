@@ -948,6 +948,8 @@ export default function CopilotPage() {
       case 'error':
         setError(`${msg.code}: ${msg.message}`);
         if (msg.code === 'TRANSCRIPTION_CONNECT_FAILED' || msg.code === 'MIC_DENIED') {
+          if (startTimeoutRef.current !== null) window.clearTimeout(startTimeoutRef.current);
+          startTimeoutRef.current = null;
           setAppState('idle');
           audioCaptureRef.current?.stop();
           audioCaptureRef.current = null;
@@ -1081,7 +1083,7 @@ export default function CopilotPage() {
         }
         return current;
       });
-    }, 10_000);
+    }, 22_000); // Allow token sync (3s) and two Deepgram handshakes (8s each + 1s retry).
     startTimeoutRef.current = id;
   }, [
     appState,

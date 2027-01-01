@@ -33,7 +33,7 @@ export type DiarOutcome =
 // Sends the Hugging Face token to the sidecar. The sidecar only loads the
 // pyannote model on its next /diarize call, so this is cheap, and it is a
 // no-op when the token is unchanged. Returns an error message or null.
-export async function syncHuggingFaceToken(): Promise<string | null> {
+export async function syncHuggingFaceToken(signal?: AbortSignal): Promise<string | null> {
   const token = getKey('huggingface');
   if (!config.sidecarConfigured || !token) return null;
 
@@ -43,6 +43,7 @@ export async function syncHuggingFaceToken(): Promise<string | null> {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token }),
+      signal,
     });
     if (!res.ok) return `sidecar HTTP ${res.status}`;
     return null;
