@@ -98,7 +98,7 @@ export async function clearLocalSnapshot(): Promise<void> {
   }
 }
 
-function normalizeChunks(raw: unknown): TranscriptChunk[] {
+export function normalizeChunks(raw: unknown): TranscriptChunk[] {
   if (!Array.isArray(raw)) return [];
   return raw.map((c: unknown, idx: number) => {
     const o = c as Record<string, unknown>;
@@ -108,6 +108,16 @@ function normalizeChunks(raw: unknown): TranscriptChunk[] {
       isFinal: o.isFinal !== false,
       timestamp: typeof o.timestamp === 'number' ? o.timestamp : Date.now(),
       speaker: typeof o.speaker === 'string' ? o.speaker : null,
+      ...(o.speakerLocked === true ? { speakerLocked: true } : {}),
+      ...(o.edited === true && typeof o.originalText === 'string'
+        ? { edited: true, originalText: o.originalText }
+        : {}),
+      ...(o.confidence === 'likely' || o.confidence === 'uncertain' || o.confidence === 'unassigned'
+        ? {
+            confidence: o.confidence,
+            confidenceReason: typeof o.confidenceReason === 'string' ? o.confidenceReason : null,
+          }
+        : {}),
     };
   });
 }

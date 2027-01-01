@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { TranscriptChunk } from '../lib/types';
 import { canonicalLabel, displayLabel } from '../lib/speakers';
+import { confidenceFor, needsReview, nextSpeakerLabel, ConfidenceInfo } from '../lib/confidence';
 
 interface TranscriptPanelProps {
   chunks: TranscriptChunk[];
@@ -14,6 +15,12 @@ interface TranscriptPanelProps {
   onMergeSpeaker: (source: string, target: string) => void;
   speakerFilter?: string | null;
   onClearSpeakerFilter?: () => void;
+  diarizationRunning?: boolean;
+  onEditChunk?: (id: number, text: string) => void;
+  onRestoreChunk?: (id: number) => void;
+  onChangeChunkSpeaker?: (id: number, speaker: string | null) => void;
+  onAutoChunkSpeaker?: (id: number) => void;
+  correctionMessage?: string | null;
 }
 
 function formatTime(ts: number): string {
@@ -167,12 +174,19 @@ const SpeakerChip: React.FC<SpeakerChipProps> = ({
     <button
       type="button"
       onClick={onToggle}
-      title={`Label ${canonLabel}`}
+      title={`Rename or merge ${canonLabel}. Applies to every line with this label.`}
       className={`px-1.5 py-0 text-xs font-medium ${color} hover:bg-gray-800 rounded transition-colors`}
     >
       {shown}
     </button>
   );
+};
+
+const BADGE_CLASS: Record<ConfidenceInfo['kind'], string> = {
+  set_by_you: 'bg-emerald-950 text-emerald-300 border-emerald-800',
+  likely: 'bg-gray-800 text-gray-400 border-gray-700',
+  uncertain: 'bg-amber-950 text-amber-300 border-amber-800',
+  unassigned: 'bg-gray-800 text-gray-300 border-gray-600',
 };
 
 export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
@@ -186,21 +200,72 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   onMergeSpeaker,
   speakerFilter,
   onClearSpeakerFilter,
+  diarizationRunning = false,
+  onEditChunk,
+  onRestoreChunk,
+  onChangeChunkSpeaker,
+  onAutoChunkSpeaker,
+  correctionMessage,
 }) => {
+  const bodyRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const lineRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const stickRef = useRef(true);
+  const reviewCursorRef = useRef(-1);
   const [activeChip, setActiveChip] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [draft, setDraft] = useState('');
+  const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 5000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    if (!stickRef.current || editingId !== null) return;
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [chunks, partialText, livePauseSecs]);
+  }, [chunks, partialText, livePauseSecs, editingId]);
+
+  const onBodyScroll = () => {
+    const el = bodyRef.current;
+    if (!el) return;
+    stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+  };
 
   const isEmpty = chunks.length === 0 && !partialText;
-  // Chips in the header are deduped to CANONICAL speakers so merged
-  // siblings (e.g. Speaker 3 → Speaker 1) collapse into a single chip.
-  // Built from the full transcript so merge targets stay available when filtered.
   const knownCanonicals = Array.from(
     new Set(knownRawSpeakers.map((s) => canonicalLabel(s, merges)))
   );
+
+  const infos = new Map<number, ConfidenceInfo | null>();
+  const reviewIds: number[] = [];
+  for (const chunk of chunks) {
+    const info = confidenceFor(chunk, now, diarizationRunning);
+    infos.set(chunk.id, info);
+    if (needsReview(info)) reviewIds.push(chunk.id);
+  }
+
+  const jumpToNextReview = () => {
+    if (reviewIds.length === 0) return;
+    reviewCursorRef.current = (reviewCursorRef.current + 1) % reviewIds.length;
+    const id = reviewIds[reviewCursorRef.current];
+    stickRef.current = false;
+    lineRefs.current.get(id)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+
+  const beginEdit = (id: number, text: string) => {
+    setEditingId(id);
+    setDraft(text);
+  };
+  const cancelEdit = () => setEditingId(null);
+  const saveEdit = (id: number, original: string) => {
+    const trimmed = draft.trim();
+    if (trimmed.length > 0 && trimmed !== original) onEditChunk?.(id, trimmed);
+    setEditingId(null);
+  };
+
+  const canCorrect = Boolean(onEditChunk && onChangeChunkSpeaker);
 
   return (
     <div className="panel h-full">
@@ -215,6 +280,16 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
               title="Clear speaker filter"
             >
               {displayLabel(speakerFilter, merges, aliases) ?? speakerFilter} only ×
+            </button>
+          )}
+          {reviewIds.length > 0 && (
+            <button
+              type="button"
+              onClick={jumpToNextReview}
+              className="rounded bg-amber-950 px-2 py-0.5 text-[11px] font-medium text-amber-300 hover:bg-amber-900 transition-colors"
+              title="Lines where the speaker is uncertain or unassigned. Click to jump to the next one."
+            >
+              {reviewIds.length} to review ↓
             </button>
           )}
         </div>
@@ -239,12 +314,21 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
                   onClose={() => setActiveChip(null)}
                 />
               ))}
-              <span className="text-gray-700 italic">(click to label)</span>
+              <span className="text-gray-700 italic">(rename or merge: all lines)</span>
             </>
           )}
         </span>
       </div>
-      <div className="panel-body space-y-2 text-sm leading-relaxed">
+      <div
+        ref={bodyRef}
+        onScroll={onBodyScroll}
+        className="panel-body space-y-2 text-sm leading-relaxed"
+      >
+        {correctionMessage && (
+          <div role="status" className="rounded bg-gray-800 px-2 py-1 text-xs text-amber-300">
+            {correctionMessage}
+          </div>
+        )}
         {isEmpty && (
           <p className="text-gray-600 italic text-center mt-8">
             {speakerFilter
@@ -269,18 +353,130 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
           }
           const color = speakerColor(chunk.speaker, merges);
           const shown = displayLabel(chunk.speaker, merges, aliases);
+          const info = infos.get(chunk.id) ?? null;
+          const showBadge = info && info.kind !== 'likely';
+          const editing = editingId === chunk.id;
           return (
-            <div key={chunk.id || `c-${i}`} className="group flex gap-2">
+            <div
+              key={chunk.id || `c-${i}`}
+              ref={(el) => {
+                if (el) lineRefs.current.set(chunk.id, el);
+                else lineRefs.current.delete(chunk.id);
+              }}
+              className={`group flex gap-2 rounded ${
+                info && needsReview(info) ? 'border-l-2 border-amber-700 pl-1' : ''
+              }`}
+            >
               <span className="text-gray-600 text-xs font-mono pt-0.5 shrink-0 w-16 text-right">
                 {formatTime(chunk.timestamp)}
               </span>
               <div className="flex-1 min-w-0">
-                <div
-                  className={`text-[11px] font-semibold uppercase tracking-wider ${color} transition-colors`}
-                >
-                  {shown ?? <span className="text-gray-700">Speaker ?</span>}
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span
+                    className={`text-[11px] font-semibold uppercase tracking-wider ${color} transition-colors`}
+                    title={info?.reason}
+                  >
+                    {shown ?? <span className="text-gray-700">Speaker ?</span>}
+                  </span>
+                  {showBadge && info && (
+                    <span
+                      className={`rounded border px-1 text-[10px] leading-4 ${BADGE_CLASS[info.kind]}`}
+                      title={info.reason}
+                    >
+                      {info.label}
+                    </span>
+                  )}
+                  {chunk.edited && (
+                    <span
+                      className="rounded border border-sky-900 bg-sky-950 px-1 text-[10px] leading-4 text-sky-300"
+                      title={`Original: ${chunk.originalText ?? ''}`}
+                    >
+                      Edited
+                    </span>
+                  )}
+                  {canCorrect && !editing && chunk.id > 0 && (
+                    <span className="ml-auto flex items-center gap-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
+                      <button
+                        type="button"
+                        onClick={() => beginEdit(chunk.id, chunk.text)}
+                        className="text-[11px] text-gray-500 hover:text-gray-200"
+                        title="Edit the text of this line only"
+                      >
+                        Edit
+                      </button>
+                      <select
+                        value=""
+                        aria-label="Change speaker for this line"
+                        title="Change the speaker for this line only"
+                        onChange={(e) => {
+                          const value = e.target.value;
+                          e.target.value = '';
+                          if (value === '__auto__') onAutoChunkSpeaker?.(chunk.id);
+                          else if (value === '__new__')
+                            onChangeChunkSpeaker?.(chunk.id, nextSpeakerLabel(knownRawSpeakers));
+                          else if (value) onChangeChunkSpeaker?.(chunk.id, value);
+                        }}
+                        className="bg-gray-800 border border-gray-700 rounded px-1 text-[11px] text-gray-400 max-w-[120px]"
+                      >
+                        <option value="">speaker…</option>
+                        {knownCanonicals.map((canon) => (
+                          <option key={canon} value={canon}>
+                            {displayLabel(canon, merges, aliases) ?? canon}
+                          </option>
+                        ))}
+                        <option value="__new__">New speaker</option>
+                        {chunk.speakerLocked && <option value="__auto__">Use automatic label</option>}
+                      </select>
+                    </span>
+                  )}
                 </div>
-                <p className="text-gray-200">{chunk.text}</p>
+                {editing ? (
+                  <div className="mt-1 space-y-1">
+                    <textarea
+                      value={draft}
+                      autoFocus
+                      rows={Math.min(6, Math.max(2, Math.ceil(draft.length / 80)))}
+                      onChange={(e) => setDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') cancelEdit();
+                        if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) saveEdit(chunk.id, chunk.text);
+                      }}
+                      className="w-full bg-gray-800 border border-gray-700 rounded px-2 py-1 text-sm text-gray-200 focus:outline-none focus:border-emerald-600"
+                    />
+                    <div className="flex items-center gap-2 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => saveEdit(chunk.id, chunk.text)}
+                        disabled={draft.trim().length === 0}
+                        className="px-2 py-0.5 rounded bg-emerald-700 text-white hover:bg-emerald-600 disabled:opacity-40"
+                      >
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        onClick={cancelEdit}
+                        className="px-2 py-0.5 rounded bg-gray-700 text-gray-200 hover:bg-gray-600"
+                      >
+                        Cancel
+                      </button>
+                      {chunk.edited && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onRestoreChunk?.(chunk.id);
+                            setEditingId(null);
+                          }}
+                          className="text-gray-400 hover:text-gray-200 underline"
+                        >
+                          Restore original
+                        </button>
+                      )}
+                      <span className="text-gray-600">Ctrl+Enter to save</span>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-gray-200">{chunk.text}</p>
+                )}
               </div>
             </div>
           );

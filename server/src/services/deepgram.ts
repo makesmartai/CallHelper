@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // Deepgram streaming transcription service.
 //
-// Uses Listen v1 websocket streaming in @deepgram/sdk.
+// Use ws directly so handshake aborts retain their error listener.
 //
 // Returns final transcripts with audio-time offsets so the diarization
 // pipeline can match speaker labels back to transcript chunks.
@@ -9,7 +9,7 @@
 // Falls back to a mock generator when DEEPGRAM_API_KEY is not set.
 // ---------------------------------------------------------------------------
 
-import { DeepgramClient } from '@deepgram/sdk';
+import WebSocket from 'ws';
 import { config } from '../config';
 
 export type TranscriptCallback = (chunk: {
@@ -24,122 +24,160 @@ export type StatusCallback = (
   status: 'connecting' | 'connected' | 'disconnected' | 'error'
 ) => void;
 
+const bytesPerSecond = config.sampleRate * config.bytesPerSample;
+const maxPendingBytes = 10 * bytesPerSecond;
+
+function openSocket(): WebSocket {
+  const params = new URLSearchParams({
+    model: 'nova-3', language: 'en', encoding: 'linear16',
+    sample_rate: String(config.sampleRate), channels: '1',
+    interim_results: 'true', punctuate: 'true', smart_format: 'true',
+  });
+  return new WebSocket(`wss://api.deepgram.com/v1/listen?${params}`, {
+    headers: { Authorization: `Token ${config.deepgramApiKey}` },
+  });
+}
+
 export class DeepgramService {
-  private transcriber: Awaited<ReturnType<DeepgramClient['listen']['v1']['connect']>> | null = null;
-  private client: DeepgramClient | null = null;
-  private mockTimer: ReturnType<typeof setInterval> | null = null;
-  private isReady = false;
+  private socket: WebSocket | null = null;
+  private cancelStart?: () => void;
+  private retryTimer?: NodeJS.Timeout;
+  private mockTimer: NodeJS.Timeout | null = null;
+  private receivedBytes = 0;
+  private pending: Buffer[] = [];
+  private pendingBytes = 0;
 
-  constructor() {
-    if (!config.useMockDeepgram) {
-      this.client = new DeepgramClient({ apiKey: config.deepgramApiKey });
-    }
-  }
+  constructor(private readonly createSocket = openSocket) {}
 
-  async start(
-    onTranscript: TranscriptCallback,
-    onStatus: StatusCallback
-  ): Promise<void> {
+  async start(onTranscript: TranscriptCallback, onStatus: StatusCallback): Promise<void> {
     if (config.useMockDeepgram) {
       this.startMock(onTranscript, onStatus);
       return;
     }
 
-    onStatus('connecting');
+    this.receivedBytes = 0;
+    let started = false;
+    let failures = 0;
+    return new Promise<void>((resolve, reject) => {
+      this.cancelStart = () => reject(new Error('Deepgram connection cancelled'));
+      const connect = () => {
+        this.retryTimer = undefined;
+        onStatus('connecting');
+        let socket: WebSocket;
+        try {
+          socket = this.createSocket();
+        } catch (error) {
+          onStatus('error');
+          reject(error);
+          return;
+        }
+        this.socket = socket;
+        let failure: Error | undefined;
+        let keepAlive: NodeJS.Timeout | undefined;
+        let offset = 0;
+        let openedAt = 0;
+        const deadline = setTimeout(() => {
+          failure = new Error('Deepgram connect timed out after 8 seconds');
+          socket.terminate();
+        }, 8000);
 
-    this.transcriber = await this.client!.listen.v1.connect({
-      Authorization: `token ${config.deepgramApiKey}`,
-      model: 'nova-3',
-      language: 'en',
-      encoding: 'linear16',
-      sample_rate: config.sampleRate,
-      channels: 1,
-      interim_results: 'true',
-      punctuate: 'true',
-      smart_format: 'true',
+        // Closing a CONNECTING socket emits an asynchronous error before close.
+        // Keep this listener installed even when stop() cancels the attempt.
+        socket.on('error', error => {
+          failure ??= error;
+        });
+        socket.once('open', () => {
+          clearTimeout(deadline);
+          if (socket !== this.socket) return;
+          openedAt = Date.now();
+          // Each new stream starts at zero. Include any discarded audio in
+          // the offset so results still align with the session WAV.
+          offset = (this.receivedBytes - this.pendingBytes) / bytesPerSecond;
+          for (const chunk of this.pending) socket.send(chunk);
+          this.pending = [];
+          this.pendingBytes = 0;
+          keepAlive = setInterval(() => {
+            if (socket.readyState === WebSocket.OPEN) socket.send('{"type":"KeepAlive"}');
+          }, 4000);
+          this.cancelStart = undefined;
+          started = true;
+          onStatus('connected');
+          resolve();
+        });
+        socket.on('message', data => {
+          if (socket !== this.socket) return;
+          let message;
+          try {
+            message = JSON.parse(data.toString());
+          } catch {
+            console.warn('[Deepgram] Ignoring invalid response');
+            return;
+          }
+          if (message?.type !== 'Results') return;
+          const text = message.channel?.alternatives?.[0]?.transcript;
+          if (typeof text !== 'string' || !text) return;
+          const start = typeof message.start === 'number' ? offset + message.start : null;
+          onTranscript({
+            text, isFinal: Boolean(message.is_final), timestamp: Date.now(),
+            audioStart: start,
+            audioEnd: start !== null && typeof message.duration === 'number'
+              ? start + message.duration : null,
+          });
+        });
+        socket.once('close', (code, reason) => {
+          clearTimeout(deadline);
+          clearInterval(keepAlive);
+          if (socket !== this.socket) return;
+          this.socket = null;
+          const error = failure ?? new Error(`Deepgram closed: ${code} ${reason}`);
+          console.warn('[Deepgram]', error.message);
+          // Retry startup once. Once recording, keep the session alive through
+          // outages and reset backoff only after a stable connection.
+          if (openedAt && Date.now() - openedAt >= 10000) failures = 0;
+          if (!started && (failures || /Unexpected server response: 4(00|01|03)/.test(error.message))) {
+            onStatus('error');
+            reject(error);
+            return;
+          }
+          const delay = Math.min(1000 * 2 ** failures++, 15000);
+          this.retryTimer = setTimeout(connect, delay);
+          onStatus('disconnected');
+        });
+      };
+      connect();
     });
-
-    this.transcriber.on('open', () => {
-      console.log('[Deepgram] Session opened');
-      onStatus('connected');
-    });
-
-    this.transcriber.on('message', (message: any) => {
-      if (!message || message.type !== 'Results') return;
-      const transcript: string = message.channel?.alternatives?.[0]?.transcript ?? '';
-      if (!transcript) return;
-      const isFinal = Boolean(message.is_final);
-      const start = typeof message.start === 'number' ? message.start : null;
-      const duration = typeof message.duration === 'number' ? message.duration : null;
-      const end = start !== null && duration !== null ? start + duration : null;
-      onTranscript({
-        text: transcript,
-        isFinal,
-        timestamp: Date.now(),
-        audioStart: start,
-        audioEnd: end,
-      });
-      if (isFinal) {
-        console.log(`[Deepgram] Final: "${transcript.slice(0, 80)}..."`);
-      }
-    });
-
-    this.transcriber.on('error', (error: Error) => {
-      console.error('[Deepgram] Error:', error.message);
-      onStatus('error');
-    });
-
-    this.transcriber.on('close', (event) => {
-      console.log(`[Deepgram] Closed: ${event.code} - ${event.reason}`);
-      onStatus('disconnected');
-    });
-
-    try {
-      console.log('[Deepgram] Connecting websocket...');
-      this.transcriber.connect();
-      await Promise.race([
-        this.transcriber.waitForOpen(),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('Deepgram connect timed out after 8 seconds')), 8000)
-        ),
-      ]);
-      this.isReady = true;
-      console.log('[Deepgram] websocket open - ready');
-    } catch (err) {
-      console.error('[Deepgram] Failed to connect:', err);
-      onStatus('error');
-      try { this.transcriber?.close(); } catch { /* ignore */ }
-      this.transcriber = null;
-      throw err;
-    }
   }
 
-  // Forward raw PCM audio buffer to Deepgram.
-  // Drops chunks that arrive before the websocket is open.
   sendAudio(data: Buffer): void {
-    if (config.useMockDeepgram) return;
-    if (!this.transcriber || !this.isReady) return;
-    try {
-      this.transcriber.sendMedia(data);
-    } catch {
-      console.warn('[Deepgram] sendAudio failed (socket may have closed)');
+    if (config.useMockDeepgram || !data.length || (!this.socket && !this.retryTimer)) return;
+    this.receivedBytes += data.length;
+    if (this.socket?.readyState === WebSocket.OPEN) {
+      this.socket.send(data);
+      return;
+    }
+    this.pending.push(data);
+    this.pendingBytes += data.length;
+    while (this.pendingBytes > maxPendingBytes) {
+      this.pendingBytes -= this.pending.shift()!.length;
     }
   }
 
   async stop(): Promise<void> {
-    this.isReady = false;
-    if (this.mockTimer) {
-      clearInterval(this.mockTimer);
-      this.mockTimer = null;
-    }
-    if (this.transcriber) {
-      try {
-        this.transcriber.sendCloseStream({ type: 'CloseStream' });
-        this.transcriber.close();
-      } catch {
-        // Ignore close errors
-      }
-      this.transcriber = null;
+    this.cancelStart?.();
+    this.cancelStart = undefined;
+    if (this.mockTimer) clearInterval(this.mockTimer);
+    this.mockTimer = null;
+    clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+    this.pending = [];
+    this.pendingBytes = 0;
+    const socket = this.socket;
+    this.socket = null;
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send('{"type":"CloseStream"}');
+      socket.close();
+    } else if (socket?.readyState === WebSocket.CONNECTING) {
+      socket.terminate();
     }
   }
 

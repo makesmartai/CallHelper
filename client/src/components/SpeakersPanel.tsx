@@ -12,6 +12,7 @@ interface SpeakersPanelProps {
   onUnmerge: (source: string) => void;
   selectedSpeaker: string | null;
   onSelectSpeaker: (canonicalLabel: string | null) => void;
+  micDeviceId?: string;
 }
 
 const SPEAKER_COLORS = [
@@ -78,6 +79,7 @@ export const SpeakersPanel: React.FC<SpeakersPanelProps> = ({
   onUnmerge,
   selectedSpeaker,
   onSelectSpeaker,
+  micDeviceId,
 }) => {
   const [collapsed, setCollapsed] = useState(false);
 
@@ -102,9 +104,16 @@ export const SpeakersPanel: React.FC<SpeakersPanelProps> = ({
       setIsRecording(true);
       setRecordTime(0);
 
-      const capture = await startAudioCapture((buffer) => {
+      const onChunk = (buffer: ArrayBuffer) => {
         audioChunksRef.current.push(buffer.slice(0));
-      });
+      };
+      let capture: AudioCapture;
+      try {
+        capture = await startAudioCapture(onChunk, micDeviceId ? { deviceId: micDeviceId } : undefined);
+      } catch (err) {
+        if (!micDeviceId) throw err;
+        capture = await startAudioCapture(onChunk);
+      }
       audioCaptureRef.current = capture;
       setEnrollStatus('Recording...');
 

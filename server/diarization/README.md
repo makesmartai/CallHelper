@@ -15,9 +15,16 @@ Node backend  ──WS /stream-transcribe (PCM)► Python (FastAPI + Parakeet ML
 
 1. Create an account on [Hugging Face](https://huggingface.co/) and generate a
    read-only access token: <https://hf.co/settings/tokens>
-2. Accept the gated-model terms for
-   <https://hf.co/pyannote/speaker-diarization-3.1>
-   (a single "Agree and access repository" click).
+2. Grant the token read access and accept the gated terms for the
+   [3.1 pipeline](https://hf.co/pyannote/speaker-diarization-3.1),
+   [segmentation](https://hf.co/pyannote/segmentation-3.0) and
+   [Community-1](https://hf.co/pyannote/speaker-diarization-community-1).
+   The 3.1 `config.yaml` selects segmentation and
+   [WeSpeaker](https://hf.co/pyannote/wespeaker-voxceleb-resnet34-LM)
+   checkpoints (`pytorch_model.bin` in each repository). pyannote.audio
+   4.0.7 also loads Community-1's `plda/xvec_transform.npz` and
+   `plda/plda.npz` during initialization, even for 3.1's agglomerative
+   clustering.
 3. Install Python deps with [uv](https://docs.astral.sh/uv/). It reads
    `.python-version` (3.14), fetches that Python if needed, and installs the
    exact versions in `uv.lock` into `.venv`:
@@ -45,13 +52,13 @@ uv run service.py   # loads ../.env (server/.env) via python-dotenv
 ```
 
 `start.sh` at the repo root does this for you when `server/diarization/.venv`
-exists.
+matches the pinned Python version and lockfile.
 
 The local transcription engine requires Apple Silicon. It downloads
 `mlx-community/parakeet-tdt-0.6b-v2` on its first use; set `PARAKEET_MODEL`
 to use a different compatible Parakeet MLX model.
 
-Health check: <http://127.0.0.1:8765/health>
+Health check: <http://127.0.0.1:8879/health>
 
 ## Memory usage
 

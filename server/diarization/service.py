@@ -24,7 +24,7 @@ from typing import Optional
 from dotenv import load_dotenv
 
 # Load server/.env so `uv run service.py` works without start.sh. Variables
-# already in the environment (e.g. exported by start.sh) take precedence.
+# already in the environment take precedence.
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 # ---------------------------------------------------------------------------
@@ -79,7 +79,7 @@ log = logging.getLogger("sidecar")
 HF_TOKEN = os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_TOKEN")
 MODEL_NAME = os.environ.get("PYANNOTE_MODEL", "pyannote/speaker-diarization-3.1")
 HOST = os.environ.get("DIARIZATION_HOST", "0.0.0.0")
-PORT = int(os.environ.get("DIARIZATION_PORT", "8765"))
+PORT = int(os.environ.get("DIARIZATION_PORT", "8879"))
 PARAKEET_MODEL = os.environ.get(
     "PARAKEET_MODEL", "mlx-community/parakeet-tdt-0.6b-v2"
 )
@@ -216,6 +216,7 @@ class DiarizationService:
         # window of audio this call was given. Named profiles always win.
         speaker_mapping = {}
         speaker_embeddings: dict = {}
+        speaker_match: dict = {}
         try:
             profiles = {}
             profiles_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data/profiles"))
@@ -254,6 +255,7 @@ class DiarizationService:
                     if name:
                         speaker_mapping[speaker_id] = name
                         resolved_label = name
+                        speaker_match[name] = sim
                         log.info(f"Mapped speaker {speaker_id} -> profile '{name}' (sim: {sim:.2f})")
 
                 if speaker_id not in speaker_mapping and known:
@@ -261,6 +263,7 @@ class DiarizationService:
                     if label:
                         speaker_mapping[speaker_id] = label
                         resolved_label = label
+                        speaker_match[label] = sim
                         log.info(f"Mapped speaker {speaker_id} -> known '{label}' (sim: {sim:.2f})")
 
                 speaker_embeddings[resolved_label] = speaker_emb
@@ -285,6 +288,7 @@ class DiarizationService:
             "num_speakers": len(speakers),
             "took_ms": took_ms,
             "speaker_embeddings": {k: v.tolist() for k, v in speaker_embeddings.items()},
+            "speaker_match": speaker_match,
         }
 
     def get_embedding(self, wav_bytes: bytes) -> np.ndarray:

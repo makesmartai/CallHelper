@@ -28,11 +28,37 @@ export interface TranscriptChunk {
   // user-facing label like "Speaker 1", or null if diarization hasn't
   // labeled this chunk yet
   speaker: string | null;
+  speakerLocked?: boolean;
+  edited?: boolean;
+  originalText?: string;
+  confidence?: ConfidenceTier;
+  confidenceReason?: string | null;
 }
+
+export type ConfidenceTier = 'likely' | 'uncertain' | 'unassigned';
 
 export interface SpeakerUpdate {
   id: number;
   speaker: string | null;
+  confidence?: ConfidenceTier;
+  confidenceReason?: string | null;
+}
+
+export interface ServiceStatusMessage {
+  type: 'status';
+  service: 'deepgram' | 'openai' | 'diarization';
+  status: string;
+  detail?: string;
+  code?: string;
+  at?: number;
+  nextAttemptAt?: number;
+  failures?: number;
+  lastSuccessAt?: number;
+  lastError?: { message: string; code: string; at: number };
+  model?: string;
+  requestedModel?: string;
+  waitingFor?: string;
+  nextRunAt?: number;
 }
 
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
@@ -57,7 +83,10 @@ export type ServerMessage =
       numSpeakers: number;
       tookMs: number;
     }
-  | { type: 'status'; service: 'deepgram' | 'openai' | 'diarization'; status: string }
+  | ServiceStatusMessage
+  | { type: 'notice'; code: string; message: string }
+  | { type: 'chunk_corrected'; chunk: TranscriptChunk }
+  | { type: 'chunk_correction_failed'; id: number; message: string }
   | { type: 'error'; code: string; message: string }
   | { type: 'session_saved'; sessionId: string; filePath: string }
   | { type: 'analysis'; result: string; timestamp: number }
@@ -71,7 +100,7 @@ export type ServerMessage =
 
 // Client → server messages (audio chunks are sent as binary, not JSON).
 export type ClientMessage =
-  | { type: 'start_session' }
+  | { type: 'start_session'; nextChunkId?: number }
   | { type: 'stop_session' }
   | { type: 'load_transcript'; transcriptChunks: TranscriptChunk[] }
   | { type: 'set_model'; model: string }
@@ -82,6 +111,16 @@ export type ClientMessage =
   | { type: 'set_diarization_enabled'; enabled: boolean }
   | { type: 'set_speaker_aliases'; aliases: Record<string, string> }
   | { type: 'set_speaker_merges'; merges: Record<string, string> }
-  | { type: 'set_notes'; notes: string };
+  | { type: 'set_notes'; notes: string }
+  | { type: 'set_analysis_interval'; intervalMs: number }
+  | {
+      type: 'correct_chunk';
+      id: number;
+      text?: string;
+      speaker?: string | null;
+      autoSpeaker?: boolean;
+      restore?: boolean;
+      newSpeaker?: boolean;
+    };
 
 export type AppState = 'idle' | 'starting' | 'listening' | 'stopping';

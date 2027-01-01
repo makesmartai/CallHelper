@@ -12,6 +12,9 @@ interface KeysDialogProps {
 export function KeysDialog({ status, saving, error, onSave, onContinueWithout }: KeysDialogProps) {
   const [values, setValues] = useState<SavedKeys>({});
 
+  const [editing, setEditing] = useState<Partial<Record<KeyId, boolean>>>({});
+  const hasChanges = Object.values(values).some((v) => v?.trim());
+
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const entered: SavedKeys = {};
@@ -43,48 +46,74 @@ export function KeysDialog({ status, saving, error, onSave, onContinueWithout }:
               API keys
             </h2>
             <p className="text-xs text-gray-400 mt-1">
-              Keys are saved in this browser and sent to the Call Copilot server running on your
-              machine. Leave a field blank to keep its current setting.
+              Configured keys are hidden. New entries are saved in this browser and override server
+              settings without changing your .env file.
             </p>
           </div>
 
           {KEY_FIELDS.map((field) => {
-            const source = status?.[field.id]?.source ?? 'none';
-            const hint =
-              source === 'browser'
-                ? 'Saved in this browser'
-                : source === 'env'
-                ? 'Set in server/.env'
-                : 'Not set';
+            const key = status?.[field.id];
+            const configured = key?.configured;
+            const showInput = !configured || editing[field.id];
+            const hint = !key
+              ? 'Status unavailable'
+              : !configured
+                ? 'Not configured'
+                : key.source === 'env'
+                  ? '✓ Configured · server/.env'
+                  : '✓ Configured · browser';
             return (
-              <div key={field.id} className="space-y-1">
-                <div className="flex items-baseline justify-between gap-2">
-                  <label htmlFor={`key-${field.id}`} className="text-sm font-medium text-gray-200">
-                    {field.label}
-                  </label>
-                  <span className="text-xs text-gray-500">{hint}</span>
+              <div key={field.id} className="space-y-2 border-t border-gray-800 pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-sm font-medium text-gray-100">{field.label}</span>
+                  <div className="flex items-center gap-3">
+                    <span
+                      className={configured ? 'text-xs text-emerald-300' : 'text-xs text-gray-400'}
+                    >
+                      {hint}
+                    </span>
+                    {configured && (
+                      <button
+                        type="button"
+                        disabled={saving}
+                        className="text-xs text-sky-300 hover:underline"
+                        aria-label={(showInput ? 'Cancel change to ' : 'Change ') + field.label}
+                        onClick={() => {
+                          setEditing((prev) => ({ ...prev, [field.id]: !showInput }));
+                          setValue(field.id, '');
+                        }}
+                      >
+                        {showInput ? 'Cancel' : 'Change'}
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <input
-                  id={`key-${field.id}`}
-                  type="password"
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={values[field.id] ?? ''}
-                  onChange={(event) => setValue(field.id, event.target.value)}
-                  placeholder={source === 'none' ? field.placeholder : 'Leave blank to keep current key'}
-                  className="w-full bg-gray-800 border border-gray-700 rounded px-3 py-1.5 text-sm text-gray-100 font-mono focus:outline-none focus:border-emerald-600"
-                />
-                <p className="text-xs text-gray-500">
-                  {field.help}{' '}
-                  <a
-                    href={field.href}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-emerald-500 hover:text-emerald-400 underline"
-                  >
-                    Get a key
-                  </a>
-                </p>
+                {showInput && (
+                  <>
+                    <input
+                      id={`key-${field.id}`}
+                      aria-label={field.label + ' API key'}
+                      type="password"
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={values[field.id] ?? ''}
+                      onChange={(event) => setValue(field.id, event.target.value)}
+                      placeholder={configured ? 'Enter replacement key' : field.placeholder}
+                      className="w-full bg-gray-800 border border-gray-700 rounded px-3 py-1.5 text-sm text-gray-100 font-mono focus:outline-none focus:border-emerald-600"
+                    />
+                    <p className="text-xs text-gray-500">
+                      {field.help}{' '}
+                      <a
+                        href={field.href}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-emerald-500 hover:text-emerald-400 underline"
+                      >
+                        Get a key
+                      </a>
+                    </p>
+                  </>
+                )}
               </div>
             );
           })}
@@ -101,11 +130,11 @@ export function KeysDialog({ status, saving, error, onSave, onContinueWithout }:
               onClick={onContinueWithout}
               className="px-3 py-1.5 rounded text-sm font-medium bg-gray-800 hover:bg-gray-700 text-gray-300 transition-colors"
             >
-              Continue without them
+              Close
             </button>
             <button
               type="submit"
-              disabled={saving}
+              disabled={saving || !hasChanges}
               className="px-3 py-1.5 rounded text-sm font-semibold bg-emerald-700 hover:bg-emerald-600 text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
             >
               {saving ? 'Saving…' : 'Save keys'}

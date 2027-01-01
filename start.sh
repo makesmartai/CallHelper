@@ -15,9 +15,9 @@ DIAR_IMPORT_ERROR=""
 # uv owns the sidecar's Python (3.14, from server/diarization/.python-version)
 # and its venv. An unrelated activated venv would make uv warn and is never
 # what we want here.
-unset VIRTUAL_ENV
+unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
 
-# Fail if the venv's python is missing or cannot import the sidecar's deps.
+# Reject an old interpreter or stale packages without changing the environment.
 # Invoke it directly rather than through `source activate`, which can hide a
 # broken venv behind a pyenv shim.
 diar_venv_is_healthy() {
@@ -26,8 +26,16 @@ diar_venv_is_healthy() {
     DIAR_IMPORT_ERROR="venv python is missing or not executable"
     return 1
   fi
+  if ! "$DIAR_PYTHON" -I -c 'import sys; sys.exit("%d.%d" % sys.version_info[:2] != sys.argv[1])' "$(cat "$DIAR_DIR/.python-version")"; then
+    DIAR_IMPORT_ERROR="venv Python does not match .python-version"
+    return 1
+  fi
+  if ! uv sync --check --locked --offline --no-python-downloads --no-cache --project "$DIAR_DIR" >/dev/null 2>&1; then
+    DIAR_IMPORT_ERROR="cannot verify venv against uv.lock; check uv and rerun --install"
+    return 1
+  fi
   local err
-  if ! err="$("$DIAR_PYTHON" -c "import numpy, fastapi, pyannote.audio" 2>&1)"; then
+  if ! err="$("$DIAR_PYTHON" -c "import numpy, fastapi, dotenv, pyannote.audio, parakeet_mlx" 2>&1)"; then
     DIAR_IMPORT_ERROR="$(printf '%s\n' "$err" | grep -E '^(ImportError|ModuleNotFoundError)' | tail -1 || true)"
     if [[ -z "$DIAR_IMPORT_ERROR" ]]; then
       DIAR_IMPORT_ERROR="$(printf '%s\n' "$err" | tail -1 || true)"
@@ -41,15 +49,14 @@ ENV_FILE="$ROOT/server/.env"
 ENV_TEMPLATE="$ROOT/server/.env.example"
 
 # Replace the `NAME=` line in a dotenv file. Values are validated by the
-# caller, so they need no quoting for either dotenv or `.` (bash source).
+# caller, so they need no quoting in the dotenv file.
 set_env_value() {
-  local file="$1" name="$2" value="$3" tmp
-  tmp="$(mktemp "$file.XXXXXX")"
-  awk -v name="$name" -v value="$value" '
-    index($0, name "=") == 1 { print name "=" value; next }
+  local file="$1" name="$2"
+  ENV_VALUE="$3" awk -v name="$name" '
+    index($0, name "=") == 1 { print name "=" ENVIRON["ENV_VALUE"]; next }
     { print }
-  ' "$file" > "$tmp"
-  mv "$tmp" "$file"
+  ' "$file" > "$file.next"
+  mv "$file.next" "$file"
 }
 
 # Create server/.env from the template on first install and, if a terminal
@@ -59,10 +66,14 @@ setup_server_env() {
     echo "server/.env already exists; leaving it unchanged."
     return 0
   fi
-  local tmp
-  tmp="$(umask 077 && mktemp "$ENV_FILE.XXXXXX")"
-  cp "$ENV_TEMPLATE" "$tmp"
-  chmod 600 "$tmp"
+  # Keep both the draft and any in-progress rewrite inside a private directory.
+  ENV_TMP_DIR="$(mktemp -d "$ENV_FILE.XXXXXX")"
+  trap 'rm -f "$ENV_TMP_DIR/draft" "$ENV_TMP_DIR/draft.next"; rmdir "$ENV_TMP_DIR"' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  local tmp="$ENV_TMP_DIR/draft"
+  (umask 077 && cat "$ENV_TEMPLATE" > "$tmp")
 
   if [[ -t 0 ]]; then
     echo ""
@@ -93,7 +104,7 @@ setup_server_env() {
           echo "    Skipped $name: unexpected characters. Edit server/.env by hand to set it." >&2
           continue
         fi
-        set_env_value "$tmp" "$name" "$value"
+        (umask 077 && set_env_value "$tmp" "$name" "$value")
         echo "    Saved $name."
       done
     fi
@@ -101,6 +112,8 @@ setup_server_env() {
     echo "No terminal attached; created server/.env from the template without keys."
   fi
   mv "$tmp" "$ENV_FILE"
+  rmdir "$ENV_TMP_DIR"
+  trap - EXIT HUP INT TERM
   echo "Wrote server/.env (readable only by you; gitignored)."
 }
 
@@ -130,8 +143,11 @@ if [[ "${1:-}" == "--install" || "${1:-}" == "-i" ]]; then
   if [[ ! -f client/.env ]]; then
     cp client/.env.example client/.env
   fi
-  (cd server && npm install)
-  (cd client && npm install)
+  # Use the locked native binaries. A blanket rebuild can fetch Node headers
+  # even when better-sqlite3 already includes the correct prebuild.
+  for project in server client; do
+    (cd "$project" && npm ci --ignore-scripts && npm rebuild esbuild --offline)
+  done
   if ! command -v uv >/dev/null 2>&1; then
     echo "uv is required for the pyannote sidecar. Install it with 'brew install uv'" >&2
     echo "(or see https://docs.astral.sh/uv/), then re-run $0 --install." >&2
@@ -144,7 +160,7 @@ if [[ "${1:-}" == "--install" || "${1:-}" == "-i" ]]; then
   # rebuilds .venv if it was made with another interpreter.
   uv sync --locked --project "$DIAR_DIR"
   if ! diar_venv_is_healthy; then
-    echo "Diarization venv installed but import still fails:" >&2
+    echo "Diarization venv failed validation after sync:" >&2
     echo "  ${DIAR_IMPORT_ERROR:-unknown import error}" >&2
     exit 1
   fi
@@ -159,12 +175,19 @@ if [[ ! -d client/node_modules ]]; then
   exit 1
 fi
 
-# Source server/.env if present so HF_TOKEN flows into the Python sidecar.
-if [[ -f server/.env ]]; then
-  set -a
-  # shellcheck disable=SC1091
-  . server/.env
-  set +a
+# Read only launcher settings. The backend and sidecar load their own keys.
+# Parse dotenv as data, keeping exported values (including empty ones).
+if [[ -f "$ENV_FILE" ]]; then
+  launcher_setting() {
+    (cd server && node -e '
+      const values = require("dotenv").parse(require("node:fs").readFileSync(".env"));
+      process.stdout.write(values[process.argv[1]] ?? "");
+    ' "$1")
+  }
+  PORT="${PORT-$(launcher_setting PORT)}"
+  CLIENT_PORT="${CLIENT_PORT-$(launcher_setting CLIENT_PORT)}"
+  DIARIZATION_PORT="${DIARIZATION_PORT-$(launcher_setting DIARIZATION_PORT)}"
+  OPEN_BROWSER="${OPEN_BROWSER-$(launcher_setting OPEN_BROWSER)}"
 fi
 
 DIAR_SHOULD_START=0
@@ -173,10 +196,10 @@ if [[ -d "$DIAR_DIR/.venv" ]] && diar_venv_is_healthy; then
 fi
 
 PORTS_OK=1
-require_port_free "${PORT:-3001}" "backend (PORT)" || PORTS_OK=0
-require_port_free "${CLIENT_PORT:-5173}" "client/vite (CLIENT_PORT)" || PORTS_OK=0
+require_port_free "${PORT:-8878}" "backend (PORT)" || PORTS_OK=0
+require_port_free "${CLIENT_PORT:-8877}" "client/vite (CLIENT_PORT)" || PORTS_OK=0
 if [[ "$DIAR_SHOULD_START" -eq 1 ]]; then
-  require_port_free "${DIARIZATION_PORT:-8765}" "diarization sidecar (DIARIZATION_PORT)" || PORTS_OK=0
+  require_port_free "${DIARIZATION_PORT:-8879}" "diarization sidecar (DIARIZATION_PORT)" || PORTS_OK=0
 fi
 if [[ "$PORTS_OK" -eq 0 ]]; then
   echo "" >&2
@@ -187,9 +210,10 @@ fi
 SERVER_PID=""
 CLIENT_PID=""
 DIAR_PID=""
+OPEN_PID=""
 
 cleanup() {
-  for pid in "$SERVER_PID" "$CLIENT_PID" "$DIAR_PID"; do
+  for pid in "$SERVER_PID" "$CLIENT_PID" "$DIAR_PID" "$OPEN_PID"; do
     if [[ -n "$pid" ]]; then
       kill "$pid" 2>/dev/null || true
     fi
@@ -207,18 +231,18 @@ if [[ "$DIAR_SHOULD_START" -eq 1 ]]; then
     exec "$DIAR_PYTHON" service.py
   ) &
   DIAR_PID=$!
-  echo "Pyannote diarization sidecar starting (PID $DIAR_PID, http://0.0.0.0:${DIARIZATION_PORT:-8765})"
+  echo "Pyannote diarization sidecar starting (PID $DIAR_PID, http://0.0.0.0:${DIARIZATION_PORT:-8879})"
 elif [[ ! -d "$DIAR_DIR/.venv" ]]; then
   echo "Pyannote sidecar venv not found at server/diarization/.venv"
   echo "  Diarization will be disabled. Run: $0 --install  to set it up."
 else
-  echo "Pyannote sidecar venv at server/diarization/.venv failed to import:"
+  echo "Pyannote sidecar venv at server/diarization/.venv failed validation:"
   echo "  ${DIAR_IMPORT_ERROR:-unknown import error}"
   echo "  Diarization will be disabled. Run: $0 --install  to resync it with uv."
 fi
 
 # 2. Node backend
-( cd server && exec npm run dev ) &
+( cd server && export COPILOT_LAUNCHER_PID="$$" COPILOT_SIDECAR_PID="$DIAR_PID" && exec npm run dev ) &
 SERVER_PID=$!
 
 # 3. Vite frontend.
@@ -226,8 +250,8 @@ SERVER_PID=$!
 # so drop it in this process and pass it as BACKEND_PORT for the proxy.
 (
   cd client
-  backend_port="${PORT:-3001}"
-  client_port="${CLIENT_PORT:-5173}"
+  backend_port="${PORT:-8878}"
+  client_port="${CLIENT_PORT:-8877}"
   unset PORT
   export BACKEND_PORT="$backend_port"
   export CLIENT_PORT="$client_port"
@@ -237,14 +261,31 @@ CLIENT_PID=$!
 
 echo ""
 echo "Call Copilot:"
-echo "  server PID $SERVER_PID  ->  http://0.0.0.0:${PORT:-3001}"
-echo "  client PID $CLIENT_PID  ->  http://0.0.0.0:${CLIENT_PORT:-5173}"
+echo "  server PID $SERVER_PID  ->  http://0.0.0.0:${PORT:-8878}"
+echo "  client PID $CLIENT_PID  ->  http://0.0.0.0:${CLIENT_PORT:-8877}"
 if [[ -n "$DIAR_PID" ]]; then
-  echo "  diar   PID $DIAR_PID   ->  http://0.0.0.0:${DIARIZATION_PORT:-8765}"
+  echo "  diar   PID $DIAR_PID   ->  http://0.0.0.0:${DIARIZATION_PORT:-8879}"
 fi
 echo ""
 echo "Press Ctrl+C to stop."
 echo ""
+
+if [[ "${OPEN_BROWSER:-1}" != "0" ]] && command -v open >/dev/null 2>&1; then
+  (
+    app_url="http://localhost:${CLIENT_PORT:-8877}"
+    api_url="http://localhost:${PORT:-8878}/health"
+    for _ in {1..60}; do
+      if curl -s -o /dev/null --max-time 5 "$app_url" &&
+         curl -s -o /dev/null --max-time 5 "$api_url"; then
+        open "$app_url"
+        exit 0
+      fi
+      sleep 0.5
+    done
+    echo "Browser not opened: servers were not ready in time. Visit $app_url" >&2
+  ) &
+  OPEN_PID=$!
+fi
 
 while kill -0 "$SERVER_PID" 2>/dev/null && kill -0 "$CLIENT_PID" 2>/dev/null; do
   sleep 0.3
